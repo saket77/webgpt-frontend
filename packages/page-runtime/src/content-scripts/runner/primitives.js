@@ -171,7 +171,63 @@
     await new Promise((resolve) => setTimeout(resolve, 150));
   }
 
-  async function fillElement(el, value, { exactTarget = false } = {}) {
+  function fillNativeEditable(el, value, nativeLineBreaks) {
+    const isEditableTarget = () => el.isConnected && el.isContentEditable &&
+      ["true", "plaintext-only"].includes(el.contentEditable) &&
+      !el.closest('[hidden], [inert], [aria-hidden="true"], [aria-readonly="true"], [aria-disabled="true"]');
+    const isBlankEditable = () => isEditableTarget() && el.textContent === "" &&
+      !el.querySelector('*:not(p):not(br), [contenteditable], [draggable="true"]');
+    if (typeof value !== "string" || !value || !isBlankEditable()) {
+      throw new Error("Native text insertion requires an empty editable target.");
+    }
+
+    el.scrollIntoView({ block: "center", inline: "center" });
+    el.focus?.();
+    const document = el.ownerDocument;
+    const selection = document.getSelection();
+    if (document.activeElement !== el || !selection || !isBlankEditable()) {
+      throw new Error("Native text insertion could not focus the editable target.");
+    }
+
+    // Keep the editor's existing paragraph and put the caret inside it.
+    const range = document.createRange();
+    range.selectNodeContents(el.querySelector("p") || el);
+    range.collapse(true);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    if (document.activeElement !== el || !selection.isCollapsed || !el.contains(selection.anchorNode) ||
+        !isBlankEditable()) {
+      throw new Error("Native text insertion could not be confirmed.");
+    }
+
+    if (nativeLineBreaks) {
+      const view = document.defaultView;
+      if (typeof view?.DataTransfer !== "function" || typeof view.ClipboardEvent !== "function") {
+        throw new Error("Plain text paste is unavailable in the target document.");
+      }
+      const clipboardData = new view.DataTransfer();
+      clipboardData.setData("text/plain", value.replace(/\r\n?/g, "\n"));
+      // Let the editor import the full draft in one event. The adapter verifies the result.
+      el.dispatchEvent(new view.ClipboardEvent("paste", {
+        clipboardData,
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+      }));
+      return;
+    }
+
+    if (!document.execCommand("insertText", false, value)) {
+      throw new Error("Native text insertion could not be confirmed.");
+    }
+  }
+
+  async function fillElement(el, value, { exactTarget = false, nativeText = false, nativeLineBreaks = false } = {}) {
+    if (nativeText) {
+      fillNativeEditable(el, value, nativeLineBreaks);
+      return;
+    }
+
     el.scrollIntoView({ block: "center", inline: "center" });
     el.focus?.();
 
