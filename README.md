@@ -428,7 +428,7 @@ Use site adapters when generic DOM extraction needs domain context, stable targe
 
 Start here:
 
-- [Site adapter authoring guide](./docs/site-adapter-authoring.md)
+- [Site adapter authoring guide](./packages/page-runtime/docs/site-adapter-authoring.md)
 
 Examples:
 

@@ -116,6 +116,7 @@ try {
   const expectedFiles = [
     "LICENSE",
     "README.md",
+    "docs/site-adapter-authoring.md",
     "dist/assets/runtime-prelude.js",
     "dist/assets/runtime-tail.js",
     "dist/assets/webmcp.js",
