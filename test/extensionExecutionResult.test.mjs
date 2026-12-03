@@ -40,13 +40,13 @@ test("successful nested action results remain successful", () => {
 
 test("frame-local receipts retain the matching planned action's frame ID", () => {
   const planned = [
-    { type: "whatsapp_prepare_message", frameId: 0 },
+    { type: "ashby_fill_application_fields", frameId: 0 },
     { type: "extract" },
   ];
   const original = {
     ok: true,
     results: [
-      { action: { type: "whatsapp_prepare_message" }, result: { ok: true, committed: true } },
+      { action: { type: "ashby_fill_application_fields" }, result: { ok: true, committed: true } },
       { action: { type: "extract" }, result: { ok: true } },
     ],
   };

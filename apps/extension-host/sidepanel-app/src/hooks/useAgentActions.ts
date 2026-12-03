@@ -2,6 +2,17 @@
 import { useCallback } from "react";
 declare const chrome: any;
 
+const CLASSIC_PLANNER_KEY = "webgpt_prefer_classic_planner";
+
+export async function readClassicPlannerPreference(): Promise<boolean> {
+  const stored = await chrome.storage.local.get(CLASSIC_PLANNER_KEY);
+  return stored?.[CLASSIC_PLANNER_KEY] === true;
+}
+
+export async function writeClassicPlannerPreference(value: boolean) {
+  await chrome.storage.local.set({ [CLASSIC_PLANNER_KEY]: value });
+}
+
 export type ProfileAttachmentRole = "resume" | "cover_letter";
 
 export type AttachmentPayload = {
@@ -26,6 +37,7 @@ export type StartAgentRequest = {
   surface?: string;
   attachments?: AttachmentPayload[];
   profileAttachments?: ProfileAttachmentPayload[];
+  plannerClient?: "classic";
 };
 
 export type AdapterMintOutcome = {
@@ -43,7 +55,18 @@ export function adapterMintStatusText(phase?: AdapterMintPhase) {
   }
 }
 
-export type AgentRunResult = { adapterMintOutcome?: AdapterMintOutcome };
+export type AgentRunResult = {
+  adapterMintOutcome?: AdapterMintOutcome;
+  runKind?: "codex";
+  runId?: string;
+};
+
+export type AgentStopResponse = {
+  ok?: boolean;
+  error?: string;
+  runKind?: "codex";
+  runId?: string;
+};
 
 async function sendToWorker<T = any>(message: any): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -57,6 +80,13 @@ async function sendToWorker<T = any>(message: any): Promise<T> {
   });
 }
 
+export async function isLocalCodexBrowserConfigured() {
+  const response = await sendToWorker<{ ok?: boolean; config?: { codexBrowserLocal?: boolean } }>({
+    type: "WEBGPT_GET_BACKEND_CONFIG",
+  });
+  return response?.ok === true && response.config?.codexBrowserLocal === true;
+}
+
 export function useAgentActions() {
   const startRun = useCallback(
     async ({
@@ -68,6 +98,7 @@ export function useAgentActions() {
       surface,
       attachments,
       profileAttachments,
+      plannerClient,
     }: StartAgentRequest) => {
       return sendToWorker<{
         ok?: boolean;
@@ -83,16 +114,14 @@ export function useAgentActions() {
         surface: surface || "",
         attachments: attachments || [],
         profileAttachments: profileAttachments || [],
+        ...(plannerClient && { plannerClient }),
       });
     },
     [],
   );
 
   const stopRun = useCallback(async (tabId: number) => {
-    return sendToWorker<{
-      ok?: boolean;
-      error?: string;
-    }>({
+    return sendToWorker<AgentStopResponse>({
       type: "WEBGPT_STOP_AGENT",
       tabId,
     });

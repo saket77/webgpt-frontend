@@ -2,7 +2,7 @@ import { MAX_EVENTS } from "./config.js";
 import { nowIso } from "./utils/common.js";
 import { getSession, saveSession } from "./state/sessionStore.js";
 
-export async function addEvent(tabId, event) {
+export async function addEvent(tabId, event, { onPersisted } = {}) {
   const session = await getSession(tabId);
 
   const entry = {
@@ -16,6 +16,7 @@ export async function addEvent(tabId, event) {
   }
 
   await saveSession(tabId, session);
+  onPersisted?.();
 
   try {
     await chrome.runtime.sendMessage({

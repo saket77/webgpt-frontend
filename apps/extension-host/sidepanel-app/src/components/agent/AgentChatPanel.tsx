@@ -23,6 +23,7 @@ import {
   type ReactNode,
 } from "react";
 import { useAgentUX } from "../../providers";
+import type { AgentSession } from "../../controllers/useAgentRunController";
 import {
   adapterMintStatusText,
   type AdapterMintPhase,
@@ -64,17 +65,6 @@ type AgentEvent = {
   actionCount?: number;
   executedActionCount?: number;
   noActions?: boolean;
-};
-
-type AgentSession = {
-  attachedTabId?: number;
-  running?: boolean;
-  awaitingNavigation?: boolean;
-  pausedReason?: string | null;
-  stopRequested?: boolean;
-  step?: number;
-  pendingStep?: number | null;
-  goal?: string;
 };
 
 type AgentChatPanelProps = {

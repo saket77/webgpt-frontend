@@ -49,6 +49,18 @@ for (const entry of requiredDistEntries) {
   );
 }
 
+const adapterDirectory = "content-scripts/adapters/";
+const expectedAdapterFiles = PAGE_RUNTIME_SCRIPT_FILES.filter((file) => file.startsWith(adapterDirectory));
+const builtAdapterFiles = walk(path.join(distDir, adapterDirectory))
+  .filter((file) => file.endsWith(".js"))
+  .map((file) => path.relative(distDir, file).split(path.sep).join("/"));
+for (const file of expectedAdapterFiles) {
+  assert(builtAdapterFiles.includes(file), `Built extension is missing a catalog adapter: ${file}`);
+}
+for (const file of builtAdapterFiles) {
+  assert(expectedAdapterFiles.includes(file), `Built extension includes an unlisted adapter: ${file}`);
+}
+
 const pageRuntimeFiles = walk(
   path.join(repoRoot, "packages", "page-runtime", "src", "content-scripts"),
 );

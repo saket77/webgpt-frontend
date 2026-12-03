@@ -1,0 +1,987 @@
+import { addEvent } from "../events.js";
+import { getEmptySession, getSession, replaceSession, saveSession } from "../state/sessionStore.js";
+import { createCodexPageRuntime, runtimeIdentity } from "./codexPageRuntime.js";
+
+const runsByTab = new Map();
+const verificationRunsByTab = new Map();
+const connectionTimeoutMs = 10_000;
+const navigationTimeoutMs = 8_000;
+const activityLimit = 100;
+const activitySources = new Set(["codex", "chrome", "projection", "pomerado", "verification"]);
+const activityPhases = new Set(["started", "completed", "failed", "notice"]);
+const profileKey = "webgpt_codex_profile";
+let profilePromise;
+const utilityWorldPrefix = "__playwright_utility_world_";
+const allowedMethods = new Set([
+  "Accessibility.getFullAXTree",
+  "DOM.describeNode",
+  "DOM.getBoxModel",
+  "DOM.getContentQuads",
+  "DOM.resolveNode",
+  "DOM.scrollIntoViewIfNeeded",
+  "Input.dispatchMouseEvent",
+  "Log.enable",
+  "Network.enable",
+  "Page.addScriptToEvaluateOnNewDocument",
+  "Page.captureScreenshot",
+  "Page.createIsolatedWorld",
+  "Page.enable",
+  "Page.getFrameTree",
+  "Page.getLayoutMetrics",
+  "Page.removeScriptToEvaluateOnNewDocument",
+  "Page.setLifecycleEventsEnabled",
+  "Runtime.callFunctionOn",
+  "Runtime.enable",
+  "Runtime.evaluate",
+  "Runtime.getProperties",
+  "Runtime.releaseObject",
+  "Runtime.runIfWaitingForDebugger",
+]);
+const readOnlyCdpMethods = new Set([
+  "Accessibility.getFullAXTree",
+  "DOM.describeNode",
+  "DOM.getBoxModel",
+  "DOM.getContentQuads",
+  "Page.captureScreenshot",
+  "Page.getFrameTree",
+  "Page.getLayoutMetrics",
+]);
+const readOnlyHostMethods = new Set([
+  "observe", "capture_screenshot", "recover_verification", "inspect_verification", "verify_workflow",
+]);
+const writePauseError = "The tab is connected in read-only mode while WebGPT checks the previous action.";
+const allowedEvents = new Set([
+  "Page.lifecycleEvent",
+  "Page.navigatedWithinDocument",
+  "Runtime.executionContextCreated",
+  "Runtime.executionContextDestroyed",
+  "Runtime.executionContextsCleared",
+]);
+
+export function codexBrowserSocketUrl(baseUrl) {
+  const url = new URL(baseUrl);
+  const port = Number(url.port || 80);
+  if (
+    url.protocol !== "http:" ||
+    !["localhost", "127.0.0.1"].includes(url.hostname) ||
+    url.username || url.password || url.pathname !== "/" || url.search || url.hash ||
+    port < 1 || port >= 65535
+  ) {
+    return null;
+  }
+
+  return `ws://127.0.0.1:${port + 1}/codex-browser`;
+}
+
+function publish(run, kind, message, detail = {}, options) {
+  return addEvent(run.tabId, {
+    kind,
+    runKind: "codex",
+    runId: run.runId,
+    message,
+    ...detail,
+  }, options);
+}
+
+function send(run, message) {
+  if (run.socket?.readyState === WebSocket.OPEN) {
+    run.socket.send(JSON.stringify(message));
+    return true;
+  }
+  return false;
+}
+
+function queueUpdate(run, update) {
+  const next = run.updates.then(update);
+  run.updates = next.catch(error => console.warn("[WebGPT][codex]", error));
+  return next;
+}
+
+function interruptActivities(session) {
+  if (!session.codexActivity?.some(row => row.phase === "started")) return;
+  const updatedAt = new Date().toISOString();
+  session.codexActivity = session.codexActivity.map(row => row.phase === "started"
+    ? { ...row, phase: "interrupted", updatedAt }
+    : row);
+}
+
+function finish(run, status, message, { timeline, reason, detachedTabId } = {}) {
+  if (run.finished) return run.finishing;
+  run.finished = true;
+  clearTimeout(run.connectionTimer);
+
+  const uncertain = run.pendingEffects > 0 ||
+    (status !== "completed" && (run.uncertain || run.dispatchedInput || run.writePaused));
+  const summary = uncertain && !run.reportedUncertainty
+    ? `${message} A browser action may have taken effect. Check the tab before retrying.`
+    : message;
+  if (run.socket) {
+    try {
+      if (status === "stopped" && reason === "user_stopped") {
+        send(run, { type: "stop" });
+      } else if (reason) {
+        send(run, { type: "end", reason });
+      }
+      run.socket.close();
+    } catch {
+      // The socket may already have disconnected.
+    }
+  }
+
+  const releaseDebugger = async target => {
+    if (!target?.attachPromise || target.tabId === detachedTabId) return;
+    await target.attachPromise.then(
+      () => chrome.debugger.detach({ tabId: target.tabId }).catch(() => {}),
+      () => {},
+    );
+  };
+
+  function forgetRun() {
+    if (runsByTab.get(run.tabId) === run) runsByTab.delete(run.tabId);
+    if (run.verification) verificationRunsByTab.delete(run.verification.tabId);
+  }
+
+  const releasing = Promise.all([run.releasingBinding, releaseDebugger(run), releaseDebugger(run.verification)]);
+  run.finishing = queueUpdate(run, async () => {
+    await releasing;
+    const session = await getSession(run.tabId);
+    if (session.runId !== run.runId) return;
+
+    session.running = false;
+    session.codexStatus = status;
+    session.codexWritePaused = false;
+    session.codexPauseMessage = null;
+    session.codexPrompt = null;
+    interruptActivities(session);
+    if (typeof timeline === "string") session.codexTimeline = timeline;
+    session.finalResult = { summary };
+    await publish(run, `codex_${status}`, summary, {
+      ...(uncertain && { uncertain }),
+    }, { onPersisted: forgetRun });
+  }).finally(forgetRun);
+  return run.finishing;
+}
+
+function loseBinding(run, reason, detachedTabId) {
+  if (run.finished || run.bindingLost) return;
+  if (run.turnStatus !== "idle" || run.verification || run.pendingProof || run.hostBusy ||
+      run.pendingEffects > 0 || run.uncertain || run.dispatchedInput || run.writePaused) {
+    const message = reason === "document_changed"
+      ? "The selected page navigated to a new document."
+      : "Chrome detached from the selected tab.";
+    void finish(run, "failed", message, { reason, detachedTabId });
+    return;
+  }
+  run.bindingLost = true;
+  run.pageRuntime.invalidate();
+  const attachPromise = run.attachPromise;
+  run.attachPromise = undefined;
+  run.releasingBinding = detachedTabId === run.tabId || !attachPromise ? Promise.resolve() :
+    attachPromise.then(() => chrome.debugger.detach({ tabId: run.tabId }).catch(() => {}), () => {});
+  if (!send(run, { type: "binding_lost", reason })) {
+    void finish(run, "failed", "The connection to the local Codex browser service closed.");
+    return;
+  }
+  void queueUpdate(run, async () => {
+    const session = await getSession(run.tabId);
+    if (run.finished || session.runId !== run.runId) return;
+    session.codexBindingLost = true;
+    await publish(run, "codex_activity", "Send a follow-up on this origin to reattach the browser.");
+  });
+}
+
+async function requireDocument(run) {
+  const frame = await chrome.webNavigation.getFrame({ tabId: run.tabId, frameId: 0 });
+  if (
+    !frame?.documentId ||
+    frame.documentId !== run.documentId ||
+    !urlOnOrigin(frame.url, run.origin)
+  ) {
+    throw new Error("The selected page navigated to a new document.");
+  }
+  return frame;
+}
+
+function urlOnOrigin(value, origin) {
+  if (typeof value !== "string") return null;
+  try {
+    const url = new URL(value);
+    return ["http:", "https:"].includes(url.protocol) && url.origin === origin &&
+      !url.username && !url.password ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+function withinPath(url, prefix) {
+  if (typeof prefix !== "string" || !prefix.startsWith("/") || /^\/\/|[?#\\\s]/u.test(prefix)) return false;
+  const root = prefix.replace(/\/+$/u, "") || "/";
+  return root === "/" || url.pathname === root || url.pathname.startsWith(root + "/");
+}
+
+function navigationDestination(navigation, url) {
+  const from = urlOnOrigin(navigation.from.url, navigation.origin);
+  const to = urlOnOrigin(url, navigation.origin);
+  return Boolean(from && to && navigation.transitions.some(rule => rule && (
+    (rule.fromUrl === undefined ? withinPath(from, rule.fromPathPrefix) : from.href === rule.fromUrl) &&
+    (rule.toUrl === undefined ? withinPath(to, rule.toPathPrefix) : to.href === rule.toUrl)
+  )));
+}
+
+function tabEventRun(tabId) {
+  return runsByTab.get(tabId) || verificationRunsByTab.get(tabId);
+}
+
+function trackedNavigation(run, event) {
+  const lease = run.navigationLease;
+  if (!lease || lease.target.tabId !== event.tabId) return false;
+  lease.began = true;
+  if (!navigationDestination(lease.scope, event.url)) {
+    void finish(run, "failed", "The page navigated outside the approved workflow.", { reason: "document_changed" });
+  } else {
+    lease.lastEvent = Date.now();
+  }
+  return true;
+}
+
+function navigationUncertain() {
+  return Object.assign(new Error("Chrome did not confirm how the approved browser action changed the page."), { uncertain: true });
+}
+
+async function performNavigation(run, target, scope, execute) {
+  const before = await requireDocument(target);
+  if (run.finished || run.navigationLease || (target !== run && target !== run.verification) ||
+      scope?.origin !== target.origin || scope.from?.documentId !== before.documentId ||
+      scope.from?.url !== before.url || typeof scope.from?.observationId !== "string" || !scope.from.observationId ||
+      !Array.isArray(scope.transitions) || !scope.transitions.length || scope.transitions.length > 20) {
+    throw new Error("The navigation request does not match the approved browser observation.");
+  }
+  const lease = { target, scope, began: false, lastEvent: 0 };
+  run.navigationLease = lease;
+  const deadline = Date.now() + navigationTimeoutMs;
+  try {
+    const result = await execute();
+    while (!run.finished) {
+      const frame = await chrome.webNavigation.getFrame({ tabId: target.tabId, frameId: 0 }).catch(() => null);
+      const moved = frame?.documentId && (frame.documentId !== before.documentId || frame.url !== before.url);
+      if (moved) {
+        if (!navigationDestination(scope, frame.url)) throw navigationUncertain();
+        const documentChanged = frame.documentId !== before.documentId;
+        const settled = Date.now() - lease.lastEvent >= 160 &&
+          (!documentChanged || (await chrome.tabs.get(target.tabId)).status === "complete");
+        if (settled) {
+          if (result?.ok === false || result?.uncertain === true) throw navigationUncertain();
+          let debuggerPage;
+          if (documentChanged) {
+            // The existing debugger attachment follows top-level documents. Reset the
+            // CDP domains so a new Playwright connection receives the new contexts.
+            if (target === run) {
+              const debuggee = { tabId: run.tabId };
+              await Promise.all(["Runtime", "Page", "Network", "Log"].map(domain =>
+                chrome.debugger.sendCommand(debuggee, `${domain}.disable`).catch(() => {})));
+            }
+            const next = { tabId: target.tabId, documentId: frame.documentId, origin: target.origin };
+            debuggerPage = await readDebuggerPage(run, next, frame);
+          }
+          const current = await chrome.webNavigation.getFrame({ tabId: target.tabId, frameId: 0 });
+          if (run.finished) break;
+          if (current?.documentId === frame.documentId && current.url === frame.url) {
+            target.documentId = current.documentId;
+            target.currentUrl = current.url;
+            if (debuggerPage) {
+              target.frameId = debuggerPage.frameId;
+              if (target === run) resetExecutionContexts(run);
+            }
+            return { result, navigation: { from: scope.from, to: { url: current.url, documentId: current.documentId } },
+              ...(debuggerPage && { target: debuggerPage.target }) };
+          }
+        }
+      }
+      if (Date.now() >= deadline || !moved && !lease.began && result?.ok === false) {
+        if (lease.began || moved || frame?.documentId !== before.documentId || frame?.url !== before.url) throw navigationUncertain();
+        return { result };
+      }
+      await new Promise(resolve => setTimeout(resolve, 80));
+    }
+    throw navigationUncertain();
+  } catch (error) {
+    if (error.uncertain) throw error;
+    throw navigationUncertain();
+  } finally {
+    if (run.navigationLease === lease) run.navigationLease = undefined;
+  }
+}
+
+function scopedParams(run, method, params) {
+  if (!allowedMethods.has(method)) throw new Error(`Unsupported browser command: ${method}.`);
+  if (params == null) params = {};
+  if (typeof params !== "object" || Array.isArray(params)) {
+    throw new Error("Invalid browser command parameters.");
+  }
+
+  if (params.frameId !== undefined && params.frameId !== run.frameId) {
+    throw new Error("The browser command targets another frame.");
+  }
+  if (
+    (params.contextId !== undefined && !run.contextIds.has(params.contextId)) ||
+    (params.executionContextId !== undefined && !run.contextIds.has(params.executionContextId)) ||
+    params.uniqueContextId !== undefined
+  ) {
+    throw new Error("The browser command targets an unapproved execution context.");
+  }
+  if (method === "Page.addScriptToEvaluateOnNewDocument" || method === "Page.createIsolatedWorld") {
+    if (
+      typeof params.worldName !== "string" ||
+      !params.worldName.startsWith(utilityWorldPrefix) ||
+      (run.utilityWorld && run.utilityWorld !== params.worldName) ||
+      (method === "Page.addScriptToEvaluateOnNewDocument" && params.source !== "")
+    ) {
+      throw new Error("Only Playwright's utility world can be initialized.");
+    }
+    run.utilityWorld = params.worldName;
+    if (method === "Page.createIsolatedWorld") return { ...params, grantUniveralAccess: false };
+  }
+  if (method === "Page.removeScriptToEvaluateOnNewDocument" && !run.utilityScripts.has(params.identifier)) {
+    throw new Error("The browser script does not belong to this run.");
+  }
+
+  return params;
+}
+
+async function executeBrowserCommand(run, { id, method, params }) {
+  if (!Number.isSafeInteger(id) || typeof method !== "string" || run.finished) return;
+  if (run.hostBusy || run.bindingLost || run.verification) {
+    send(run, { type: "cdp_result", id, error: "This browser operation requires the WebGPT host." });
+    return;
+  }
+
+  try {
+    await requireDocument(run);
+  } catch {
+    await finish(run, "failed", "The selected page navigated to a new document.", {
+      reason: "document_changed",
+    });
+    return;
+  }
+  if (run.finished) return;
+
+  try {
+    if (run.hostBusy) throw new Error("A WebGPT host operation is already running.");
+    if (run.writePaused && !readOnlyCdpMethods.has(method)) throw new Error(writePauseError);
+    const commandParams = scopedParams(run, method, params);
+    const isInput = method.startsWith("Input.");
+    const mayMutate = isInput || method === "Runtime.evaluate" ||
+      method === "Runtime.callFunctionOn";
+    if (mayMutate) {
+      run.pendingEffects += 1;
+      run.pageRuntime.invalidate();
+    }
+    let result;
+    try {
+      if (isInput) run.dispatchedInput = true;
+      result = await chrome.debugger.sendCommand({ tabId: run.tabId }, method, commandParams);
+    } catch (error) {
+      if (mayMutate) run.uncertain = true;
+      throw error;
+    } finally {
+      if (mayMutate) run.pendingEffects -= 1;
+    }
+    if (!run.finished) {
+      if (method === "Page.getFrameTree" && result?.frameTree?.frame) {
+        result = { frameTree: { frame: result.frameTree.frame } };
+      }
+      if (method === "Page.createIsolatedWorld" && Number.isInteger(result?.executionContextId)) {
+        run.contextIds.add(result.executionContextId);
+      }
+      if (method === "Page.addScriptToEvaluateOnNewDocument" && result?.identifier) {
+        run.utilityScripts.add(result.identifier);
+      } else if (method === "Page.removeScriptToEvaluateOnNewDocument") {
+        run.utilityScripts.delete(commandParams.identifier);
+      }
+      send(run, { type: "cdp_result", id, result: result ?? {} });
+    }
+  } catch (error) {
+    if (!run.finished) send(run, { type: "cdp_result", id, error: error.message });
+  }
+}
+
+async function executeHostCommand(run, { id, method, params }) {
+  if (!Number.isSafeInteger(id) || typeof method !== "string" || run.finished) return;
+  if (run.bindingLost || run.hostBusy || run.pendingEffects > 0) {
+    send(run, { type: "host_result", id, error: "Another browser operation is running." });
+    return;
+  }
+  if (run.writePaused && !readOnlyHostMethods.has(method)) {
+    send(run, { type: "host_result", id, error: writePauseError });
+    return;
+  }
+  run.hostBusy = true;
+  const mayMutate = method === "run_actions" || method === "verify_candidate";
+  if (mayMutate) run.pendingEffects += 1;
+  try {
+    const result = await run.pageRuntime.handle(method, params);
+    if (method === "verify_candidate" && result?.verification?.passed === true) run.pendingProof = true;
+    const uncertain = result?.execution?.uncertain === true || result?.verification?.uncertain === true;
+    if (uncertain) run.uncertain = true;
+    if (!run.finished) send(run, { type: "host_result", id, result, ...(uncertain && { uncertain: true }) });
+  } catch (error) {
+    if (error.uncertain === true) run.uncertain = true;
+    if (!run.finished) send(run, { type: "host_result", id, error: error.message,
+      ...(error.uncertain === true && { uncertain: true }) });
+  } finally {
+    if (mayMutate) run.pendingEffects -= 1;
+    run.hostBusy = false;
+  }
+}
+
+function setRunStatus(session, status) {
+  session.codexStatus = status;
+  session.running = ["connecting", "running"].includes(status);
+}
+
+function appendMessage(session, message) {
+  if (!["assistant", "user"].includes(message?.role) || typeof message.id !== "string" || !message.id ||
+      typeof message.text !== "string" || !message.text.trim()) return;
+  const messages = session.codexMessages || [];
+  if (messages.some(item => item.id === message.id && item.role === message.role)) return;
+  session.codexMessages = [...messages, { role: message.role, id: message.id, text: message.text.slice(0, 32_000) }].slice(-100);
+}
+
+function activityRow(activity) {
+  const { id, source, phase, label, detail } = activity || {};
+  if (typeof id !== "string" || !id.trim() || id.length > 128 ||
+      !activitySources.has(source) || !activityPhases.has(phase) ||
+      typeof label !== "string" || !label.trim()) return null;
+
+  const at = new Date().toISOString();
+  return {
+    id, source, phase, label: label.trim().replace(/\s+/gu, " ").slice(0, 160),
+    ...(typeof detail === "string" && detail.trim() && { detail: detail.trim().replace(/\s+/gu, " ").slice(0, 400) }),
+    at,
+    updatedAt: at,
+  };
+}
+
+function handleSocketMessage(run, data) {
+  if (run.finished) return;
+  const message = JSON.parse(data);
+  if (message?.type === "cdp") return executeBrowserCommand(run, message);
+  if (message?.type === "host") return executeHostCommand(run, message);
+  if (message?.type === "browser_cell_settled") {
+    run.dispatchedInput = false;
+    return;
+  }
+
+  if (message?.type === "run" && ["running", "idle", "paused_read_only"].includes(message.status)) {
+    clearTimeout(run.connectionTimer);
+    run.turnStatus = message.status;
+    const wasPaused = run.writePaused;
+    if (message.status === "paused_read_only" || message.writePaused === true) {
+      run.writePaused = true;
+      if (message.uncertain === true) run.uncertain = true;
+    } else if (message.writePaused === false) {
+      run.writePaused = false;
+      if (wasPaused) run.uncertain = false;
+    }
+    const writePaused = run.writePaused;
+    return queueUpdate(run, async () => {
+      const session = await getSession(run.tabId);
+      if (session.runId !== run.runId) return;
+      setRunStatus(session, message.status);
+      session.codexWritePaused = writePaused;
+      if (!writePaused) session.codexPauseMessage = null;
+      else if ((!wasPaused || message.status === "paused_read_only") && typeof message.message === "string") {
+        session.codexPauseMessage = message.message;
+      }
+      if (message.bindingLost === true) session.codexBindingLost = true;
+      if (message.status !== "running") session.codexPrompt = null;
+      if (typeof message.timeline === "string") session.codexTimeline = message.timeline;
+      await publish(run, "codex_activity", message.message ||
+        (writePaused ? writePauseError :
+          message.status === "idle" ? "Codex is ready for a follow-up." : "Codex is using the selected tab."));
+    });
+  }
+
+  if (message?.type === "chat") {
+    if (message.status === "running") run.turnStatus = message.status;
+    return queueUpdate(run, async () => {
+      const session = await getSession(run.tabId);
+      if (session.runId !== run.runId) return;
+      appendMessage(session, message.message);
+      if (message.status === "running") setRunStatus(session, message.status);
+      await publish(run, "codex_activity", "Codex conversation updated.");
+    });
+  }
+
+  if (message?.type === "prompt" && typeof message.prompt?.id === "string" &&
+      typeof message.prompt?.message === "string") {
+    run.turnStatus = "awaiting_user";
+    return queueUpdate(run, async () => {
+      const session = await getSession(run.tabId);
+      if (session.runId !== run.runId) return;
+      const { id, message: question } = message.prompt;
+      session.codexPrompt = { id, message: question };
+      appendMessage(session, { role: "assistant", id, text: question });
+      setRunStatus(session, "awaiting_user");
+      await publish(run, "codex_activity", "Codex is waiting for your input.");
+    });
+  }
+
+  if (message?.type === "activity") {
+    const activity = activityRow(message.activity);
+    if (!activity && typeof message.message !== "string") return;
+    clearTimeout(run.connectionTimer);
+    return queueUpdate(run, async () => {
+      const session = await getSession(run.tabId);
+      if (session.runId !== run.runId) return;
+      if (!activity) {
+        await publish(run, "codex_activity", message.message);
+        return;
+      }
+
+      const rows = session.codexActivity || [];
+      const index = rows.findIndex(row => row.id === activity.id);
+      const previous = rows[index];
+      if (previous) {
+        if (previous.source !== activity.source || (activity.phase === "started" && previous.phase !== "started")) return;
+        activity.at = previous.at;
+        if (previous.phase === activity.phase && previous.label === activity.label && previous.detail === activity.detail) return;
+      }
+      session.codexActivity = index < 0
+        ? [...rows, activity].slice(-activityLimit)
+        : rows.map((row, position) => position === index ? activity : row);
+      await publish(run, "codex_activity", activity.label, { activity });
+    });
+  }
+
+  if (message?.type === "run" && ["completed", "failed", "stopped"].includes(message.status)) {
+    if (message.uncertain === true) {
+      run.uncertain = true;
+      run.reportedUncertainty = true;
+    }
+    const summary = message.message || {
+      completed: "Codex finished the browser task.",
+      failed: "Codex could not complete the browser task.",
+      stopped: "Codex stopped.",
+    }[message.status];
+    return finish(run, message.status, summary, { timeline: message.timeline });
+  }
+}
+
+async function openVerification(run, url, scope) {
+  const destination = urlOnOrigin(url, run.origin);
+  if (!destination || scope?.origin !== run.origin || !withinPath(destination, scope.pathPrefix) || run.verification) {
+    throw new Error("Open verification within the approved site and path.");
+  }
+  const tab = await chrome.tabs.create({ url, active: true, windowId: run.windowId });
+  if (!Number.isInteger(tab.id)) throw new Error("Chrome could not open a fresh verification tab.");
+  await replaceSession(tab.id, { ...getEmptySession(tab.id), movedToTabId: run.tabId });
+  const session = await getSession(run.tabId);
+  if (session.runId === run.runId) {
+    session.codexVerificationTabId = tab.id;
+    await saveSession(run.tabId, session);
+  }
+  for (let attempt = 0; attempt < 100 && !run.finished; attempt += 1) {
+    const current = await chrome.tabs.get(tab.id);
+    const frame = await chrome.webNavigation.getFrame({ tabId: tab.id, frameId: 0 }).catch(() => null);
+    if (current.status === "complete" && frame?.documentId && frame.url !== "about:blank") {
+      const landing = urlOnOrigin(frame.url, run.origin);
+      if (!landing || !withinPath(landing, scope.pathPrefix)) throw new Error("The verification tab navigated outside the approved workflow.");
+      const target = { tabId: tab.id, documentId: frame.documentId, currentUrl: frame.url, origin: run.origin };
+      target.attachPromise = chrome.debugger.attach({ tabId: tab.id }, "1.3");
+      run.verification = target;
+      verificationRunsByTab.set(tab.id, run);
+      await target.attachPromise;
+      const page = await readDebuggerPage(run, target, frame);
+      target.frameId = page.frameId;
+      return target;
+    }
+    await new Promise(resolve => setTimeout(resolve, 200));
+  }
+  throw new Error("The fresh verification tab was unavailable.");
+}
+
+async function readDebuggerPage(run, target, frame) {
+  const debuggee = { tabId: target.tabId };
+  await requireDocument(target);
+  const [{ targetInfo }, { frameTree }] = await Promise.all([
+    chrome.debugger.sendCommand(debuggee, "Target.getTargetInfo"),
+    chrome.debugger.sendCommand(debuggee, "Page.getFrameTree"),
+  ]);
+  const current = await requireDocument(target);
+  if (run.finished) throw new Error("The Codex conversation ended.");
+  if (!targetInfo?.targetId || targetInfo.type !== "page" || !frameTree?.frame?.id) {
+    throw new Error("Chrome did not expose the selected browser page.");
+  }
+  const url = targetInfo.url || frame.url;
+  if (!urlOnOrigin(url, target.origin) || frame.url !== current.url || url !== current.url) {
+    throw new Error("Chrome attached to a page outside the selected origin.");
+  }
+  return { frameId: frameTree.frame.id, target: {
+    targetId: targetInfo.targetId,
+    type: targetInfo.type,
+    url,
+    title: targetInfo.title || "",
+    browserContextId: targetInfo.browserContextId || run.runId,
+  } };
+}
+
+function resetExecutionContexts(run) {
+  run.contextIds.clear();
+  run.utilityScripts.clear();
+  run.utilityWorld = undefined;
+}
+
+async function attachPage(run, frame, goal) {
+  if (run.finished) return;
+  run.attachPromise = chrome.debugger.attach({ tabId: run.tabId }, "1.3");
+  await run.attachPromise;
+  if (run.finished) return;
+  const page = await readDebuggerPage(run, run, frame);
+  run.frameId = page.frameId;
+  run.currentUrl = frame.url;
+  resetExecutionContexts(run);
+  run.pageRuntime = createCodexPageRuntime({
+    goal,
+    primary: run,
+    requireDocument,
+    openVerification: (url, scope) => openVerification(run, url, scope),
+    performNavigation: (target, scope, execute) => performNavigation(run, target, scope, execute),
+    isStopped: () => run.finished,
+  });
+  return page.target;
+}
+
+async function connect(run, frame) {
+  const target = await attachPage(run, frame, run.goal);
+  if (run.finished) return;
+  run.socket = new WebSocket(run.socketUrl);
+  run.connectionTimer = setTimeout(() => {
+    void finish(run, "failed", "The local Codex browser service did not respond.");
+  }, connectionTimeoutMs);
+  run.socket.addEventListener("open", () => {
+    if (run.finished) return;
+    try {
+      send(run, {
+        type: "start",
+        runId: run.runId,
+        goal: run.goal,
+        tabId: run.tabId,
+        documentId: run.documentId,
+        origin: run.origin,
+        userAgent: globalThis.navigator?.userAgent,
+        profileId: run.profileId,
+        runtimeIdentity,
+        target,
+      });
+    } catch {
+      void finish(run, "failed", "Could not start the local Codex browser run.");
+    }
+  });
+  run.socket.addEventListener("message", ({ data }) => {
+    Promise.resolve().then(() => handleSocketMessage(run, data)).catch(() => {
+      void finish(run, "failed", "The local Codex browser connection returned an invalid response.");
+    });
+  });
+  run.socket.addEventListener("close", () => {
+    void finish(run, "failed", "The connection to the local Codex browser service closed.");
+  });
+  run.socket.addEventListener("error", () => {
+    void finish(run, "failed", "Could not connect to the local Codex browser service.");
+  });
+}
+
+async function rebind(run, { messageId, text }) {
+  await run.releasingBinding;
+  if (run.finished) throw new Error("The Codex conversation ended.");
+  const tab = await chrome.tabs.get(run.tabId);
+  const frame = await chrome.webNavigation.getFrame({ tabId: run.tabId, frameId: 0 });
+  if (!tab?.active || tab.status === "loading" || !frame?.documentId || new URL(frame.url).origin !== run.origin) {
+    throw new Error("Open the originally approved origin in the selected tab before reattaching.");
+  }
+  run.documentId = frame.documentId;
+  try {
+    const target = await attachPage(run, frame, text);
+    if (run.finished || !send(run, {
+      type: "rebind", tabId: run.tabId, documentId: run.documentId, origin: run.origin, target,
+      userAgent: globalThis.navigator?.userAgent, messageId, text,
+    })) {
+      throw new Error("The Codex conversation is no longer connected.");
+    }
+    run.bindingLost = false;
+  } catch (error) {
+    const attaching = run.attachPromise;
+    run.attachPromise = undefined;
+    await attaching?.then(() => chrome.debugger.detach({ tabId: run.tabId }).catch(() => {}), () => {});
+    throw error;
+  }
+}
+
+async function profileId() {
+  profilePromise ||= (async () => {
+    const stored = (await chrome.storage.local.get(profileKey))[profileKey];
+    if (typeof stored === "string" && /^[a-f0-9-]{36}$/u.test(stored)) return stored;
+    const id = crypto.randomUUID();
+    await chrome.storage.local.set({ [profileKey]: id });
+    return id;
+  })().catch(error => {
+    profilePromise = undefined;
+    throw error;
+  });
+  return profilePromise;
+}
+
+async function admitRun(baseUrl, frame, tabId, goal, profileId, signal) {
+  const response = await fetch(`${baseUrl}/runs/start-command`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      host: "chrome", surface: "browser_dom", goal,
+      browserContext: { tabId, documentId: frame.documentId, url: frame.url, runtimeIdentity, profileId },
+    }),
+    signal,
+  });
+  const responseBody = await response.json().catch(() => null);
+  if (!response.ok || !responseBody?.ok || responseBody.plannerClient !== "codex" ||
+      typeof responseBody.runId !== "string" || !responseBody.runId ||
+      responseBody.command?.type !== "attach_chrome" || responseBody.command.path !== "/codex-browser") {
+    throw new Error(responseBody?.error || "The local backend did not admit the Chrome Codex run.");
+  }
+  return responseBody.runId;
+}
+
+export async function startCodexBrowserRun(tabId, rawGoal, baseUrl) {
+  const goal = typeof rawGoal === "string" ? rawGoal.trim() : "";
+  if (!goal) throw new Error("Goal is required.");
+  const socketUrl = codexBrowserSocketUrl(baseUrl);
+  if (!socketUrl) throw new Error("Configure the local WebGPT backend before starting a Codex browser run.");
+  if (!Number.isInteger(tabId) || tabId < 0) throw new Error("Select a Chrome tab first.");
+  if (runsByTab.has(tabId)) throw new Error("Codex is already using this tab.");
+
+  const [tab, frame] = await Promise.all([
+    chrome.tabs.get(tabId),
+    chrome.webNavigation.getFrame({ tabId, frameId: 0 }),
+  ]);
+  await restoreCodexBrowserSession(tabId);
+  const previous = await getSession(tabId);
+  if (!tab?.active || !frame?.documentId || !/^https?:\/\//u.test(frame.url)) {
+    throw new Error("Select an active HTTP or HTTPS page before starting Codex.");
+  }
+  if (runsByTab.has(tabId) || previous.running || previous.replayRunning || previous.awaitingNavigation) {
+    throw new Error("A WebGPT run is already using this tab.");
+  }
+
+  const run = {
+    tabId,
+    windowId: tab.windowId,
+    goal,
+    socketUrl,
+    documentId: frame.documentId,
+    origin: new URL(frame.url).origin,
+    contextIds: new Set(),
+    utilityScripts: new Set(),
+    pendingEffects: 0,
+    uncertain: false,
+    writePaused: false,
+    updates: Promise.resolve(),
+    turnStatus: "connecting",
+  };
+  runsByTab.set(tabId, run);
+
+  try {
+    run.profileId = await profileId();
+    run.runId = await admitRun(baseUrl, frame, tabId, goal, run.profileId, AbortSignal.timeout(connectionTimeoutMs));
+    await requireDocument(run);
+    if (run.finished) throw new Error("The browser run already ended.");
+  } catch (error) {
+    if (runsByTab.get(tabId) === run) runsByTab.delete(tabId);
+    throw error;
+  }
+
+  const result = {
+    runKind: "codex",
+    runId: run.runId,
+    running: true,
+    codexStatus: "connecting",
+  };
+  try {
+    await queueUpdate(run, async () => {
+      await replaceSession(tabId, {
+        ...getEmptySession(tabId),
+        ...result,
+        goal,
+        lastKnownUrl: frame.url,
+        codexMessages: [{ role: "user", id: `${run.runId}:initial`, text: goal }],
+        codexActivity: [],
+        codexPrompt: null,
+      });
+      await publish(run, "codex_started", "Connecting Codex to the selected tab.");
+    });
+  } catch (error) {
+    runsByTab.delete(tabId);
+    throw error;
+  }
+
+  void connect(run, frame).catch(error => {
+    void finish(run, "failed", error.message, { reason: "attach_failed" });
+  });
+  return result;
+}
+
+export async function sendCodexChat(tabId, runId, { text, messageId, promptId }) {
+  const run = runsByTab.get(tabId);
+  const trimmed = typeof text === "string" ? text.trim() : "";
+  if (!run || run.finished || run.runId !== runId) throw new Error("The Codex conversation is no longer connected.");
+  if (!trimmed || text.length > (promptId ? 2000 : 4000) ||
+      (!promptId && (typeof messageId !== "string" || !messageId || messageId.length > 128))) {
+    throw new Error("Supply one bounded chat message.");
+  }
+
+  return queueUpdate(run, async () => {
+    const session = await getSession(tabId);
+    if (run.finished || session.runId !== runId) throw new Error("The Codex conversation changed.");
+    if (promptId ? session.codexPrompt?.id !== promptId : !["idle", "paused_read_only"].includes(session.codexStatus)) {
+      throw new Error(promptId ? "This prompt is no longer active." : "Wait for Codex before sending another message.");
+    }
+    const id = promptId ? `answer:${promptId}` : messageId;
+    if (session.codexMessages?.some(item => item.role === "user" && item.id === id)) {
+      throw new Error("That message has already been sent.");
+    }
+    if (run.bindingLost && !promptId) {
+      await rebind(run, { messageId, text });
+      session.codexBindingLost = false;
+    } else if (!send(run, promptId ? { type: "answer", promptId, text } : { type: "message", messageId, text })) {
+      throw new Error("The Codex conversation is no longer connected.");
+    }
+    appendMessage(session, { role: "user", id, text });
+    session.codexPrompt = null;
+    setRunStatus(session, "running");
+    run.turnStatus = "running";
+    await publish(run, "codex_activity", "Codex received your message.");
+    return { ok: true, runKind: "codex", runId };
+  });
+}
+
+export async function stopCodexBrowserRun(tabId) {
+  const run = runsByTab.get(tabId);
+  if (run) {
+    await finish(run, "stopped", "Codex stopped.", { reason: "user_stopped" });
+  } else {
+    await restoreCodexBrowserSession(tabId);
+  }
+  const session = await getSession(tabId);
+  return {
+    ok: true,
+    runKind: "codex",
+    runId: session.runId,
+    running: false,
+    codexStatus: session.codexStatus,
+  };
+}
+
+export async function isCodexBrowserRun(tabId) {
+  return runsByTab.has(tabId) || (await getSession(tabId)).runKind === "codex";
+}
+
+export async function restoreCodexBrowserSession(tabId) {
+  const session = await getSession(tabId);
+  if (session.runKind === "codex" && ["connecting", "running", "idle", "awaiting_user", "paused_read_only"].includes(session.codexStatus) &&
+      !runsByTab.has(tabId)) {
+    const message = "The browser connection was interrupted. Start a new run to continue.";
+    session.running = false;
+    session.codexStatus = "failed";
+    session.codexWritePaused = false;
+    session.codexPauseMessage = null;
+    session.codexPrompt = null;
+    interruptActivities(session);
+    session.finalResult = { summary: message };
+    await publish(session, "codex_failed", message, { uncertain: true });
+  }
+}
+
+export async function resetCodexBrowserRun(tabId) {
+  const session = await getSession(tabId);
+  const runId = runsByTab.get(tabId)?.runId || session.runId;
+  await stopCodexBrowserRun(tabId);
+  if ((await getSession(tabId)).runId === runId) {
+    const childTabId = session.codexVerificationTabId;
+    if (Number.isInteger(childTabId) && (await getSession(childTabId)).movedToTabId === tabId) {
+      await replaceSession(childTabId, getEmptySession(childTabId));
+    }
+    await replaceSession(tabId, getEmptySession(tabId));
+    await addEvent(tabId, { kind: "session_reset", message: "Session reset." });
+  }
+  return { ok: true };
+}
+
+export function registerCodexBrowserHandlers() {
+  chrome.debugger.onEvent.addListener((source, method, params) => {
+    const run = runsByTab.get(source.tabId);
+    if (!run || run.finished || source.sessionId) return;
+    if (method === "Inspector.targetCrashed") {
+      void finish(run, "failed", "The selected page crashed.", { reason: "target_crashed" });
+      return;
+    }
+    if (run.navigationLease || run.verification) return;
+    if (!allowedEvents.has(method) || (params?.frameId && params.frameId !== run.frameId)) return;
+
+    if (method === "Runtime.executionContextCreated") {
+      const context = params?.context;
+      if (context?.auxData?.frameId !== run.frameId ||
+          (context?.auxData?.isDefault !== true && (!run.utilityWorld || context?.name !== run.utilityWorld))) return;
+      run.contextIds.add(context.id);
+    } else if (method === "Runtime.executionContextDestroyed") {
+      if (!run.contextIds.delete(params?.executionContextId)) return;
+    } else if (method === "Runtime.executionContextsCleared") {
+      run.contextIds.clear();
+    }
+    try {
+      send(run, { type: "cdp_event", method, params });
+    } catch {
+      void finish(run, "failed", "The connection to the local Codex browser service closed.");
+    }
+  });
+
+  chrome.debugger.onDetach.addListener(({ tabId }, reason) => {
+    const run = runsByTab.get(tabId) || verificationRunsByTab.get(tabId);
+    if (run) loseBinding(run, reason || "debugger_detached", tabId);
+  });
+
+  chrome.webNavigation.onBeforeNavigate.addListener(event => {
+    const run = tabEventRun(event.tabId);
+    if (run && event.frameId === 0 && !trackedNavigation(run, event)) loseBinding(run, "document_changed");
+  });
+
+  chrome.webNavigation.onCommitted.addListener(event => {
+    const run = tabEventRun(event.tabId);
+    if (!run || event.frameId !== 0 || trackedNavigation(run, event)) return;
+    const target = event.tabId === run.tabId ? run : run.verification;
+    if (event.documentId && target.documentId !== event.documentId) loseBinding(run, "document_changed");
+  });
+
+  function sameDocumentNavigation(event) {
+    const run = tabEventRun(event.tabId);
+    if (!run || event.frameId !== 0) return;
+    const target = event.tabId === run.tabId ? run : run.verification;
+    if (target.currentUrl === event.url || trackedNavigation(run, event)) return;
+    target.currentUrl = event.url;
+    run.pageRuntime?.invalidate();
+    if (run.pendingProof || run.verification) loseBinding(run, "document_changed");
+  }
+  chrome.webNavigation.onHistoryStateUpdated.addListener(sameDocumentNavigation);
+  chrome.webNavigation.onReferenceFragmentUpdated.addListener(sameDocumentNavigation);
+
+  chrome.tabs.onCreated.addListener(tab => {
+    const run = tabEventRun(tab.openerTabId);
+    if (run?.navigationLease?.target.tabId === tab.openerTabId) {
+      void finish(run, "failed", "The browser action opened an unexpected tab.", { reason: "document_changed" });
+    }
+  });
+
+  chrome.tabs.onRemoved.addListener(tabId => {
+    const run = runsByTab.get(tabId) || verificationRunsByTab.get(tabId);
+    if (run) {
+      void finish(run, "failed", "The selected tab was closed.", { reason: "target_closed" });
+    }
+  });
+}

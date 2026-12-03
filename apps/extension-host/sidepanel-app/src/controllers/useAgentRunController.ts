@@ -1,13 +1,15 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 /* eslint-disable react-hooks/set-state-in-effect */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type RunLaunchRequest,
   useAgentLaunchRequest,
 } from "../hooks/useAgentLaunchRequest";
 import {
   adapterMintStatusText,
+  isLocalCodexBrowserConfigured,
+  readClassicPlannerPreference,
   type AdapterMintOutcome,
   type AdapterMintPhase,
   type AttachmentPayload,
@@ -47,8 +49,28 @@ export type AgentEvent = {
   outcome?: AdapterMintOutcome;
 };
 
+export type CodexActivity = {
+  id: string;
+  source: "codex" | "chrome" | "projection" | "pomerado" | "verification";
+  phase: "started" | "completed" | "failed" | "notice" | "interrupted";
+  label: string;
+  detail?: string;
+  at?: string;
+  updatedAt?: string;
+};
+
 export type AgentSession = {
   runId?: string;
+  runKind?: "codex";
+  codexStatus?: string;
+  codexWritePaused?: boolean;
+  codexPauseMessage?: string | null;
+  codexMessages?: { id: string; role: "user" | "assistant"; text: string }[];
+  codexActivity?: CodexActivity[];
+  codexPrompt?: { id: string; message: string } | null;
+  codexTimeline?: string;
+  codexBindingLost?: boolean;
+  finalResult?: { summary?: string; structuredData?: unknown } | null;
   goal?: string;
   running?: boolean;
   stopRequested?: boolean;
@@ -75,6 +97,11 @@ export type AgentSession = {
 
 type SessionScope = "home" | "template";
 
+type CodexRunTarget = {
+  tabId: number;
+  runId: string;
+};
+
 type UseAgentRunControllerArgs = {
   launchRequest?: RunLaunchRequest | null;
   onLaunchRequestHandled?: () => void;
@@ -99,6 +126,7 @@ type StartOverrides = {
   isTemplate?: boolean;
   surface?: Surface;
   attachments?: AttachmentPayload[];
+  plannerClient?: "classic";
   options?: {
     clearEvents?: boolean;
     pendingStatus?: string;
@@ -258,6 +286,22 @@ async function resumeAfterAccess(tabId: number) {
 function sessionStatusText(session?: AgentSession | null) {
   if (!session) return "Idle";
 
+  if (session.runKind === "codex") {
+    switch (session.codexStatus) {
+      case "connecting": return "Connecting Codex...";
+      case "idle": return session.codexBindingLost
+        ? "Tab disconnected. Send a follow-up from the original tab to reconnect."
+        : session.codexWritePaused ? "Browser writes paused" : "Codex ready";
+      case "paused_read_only": return "Browser writes paused";
+      case "running": return session.codexWritePaused ? "Checking the tab in read-only mode" : "Codex is working";
+      case "awaiting_user": return "Waiting for your reply";
+      case "completed": return "Codex finished";
+      case "failed": return "Codex run failed";
+      case "stopped": return "Codex stopped";
+      default: return session.running ? "Codex is working" : "Codex run ended";
+    }
+  }
+
   if (session.movedToTabId) {
     return `Session moved to tab ${session.movedToTabId}`;
   }
@@ -339,8 +383,14 @@ function foreignSessionBlocksStart(session?: AgentSession | null) {
     session?.running ||
       session?.awaitingNavigation ||
       session?.pausedReason ||
-      session?.stopRequested,
+      session?.stopRequested ||
+      codexChatIsOpen(session),
   );
+}
+
+function codexChatIsOpen(session?: AgentSession | null) {
+  return session?.runKind === "codex" &&
+    ["connecting", "running", "idle", "awaiting_user", "paused_read_only"].includes(session.codexStatus || "");
 }
 
 function applyEventToSession(
@@ -518,6 +568,15 @@ export function deriveEffectiveSessionState(
   const awaitingNavigationFromSession = Boolean(session?.awaitingNavigation);
   const pausedReasonFromSession = session?.pausedReason || null;
 
+  if (session?.runKind === "codex") {
+    return {
+      isRunning: runningFromSession,
+      isAwaitingNavigation: false,
+      pausedReason: null,
+      isPaused: false,
+    };
+  }
+
   let inferredRunning = runningFromSession;
   let inferredAwaitingNavigation = awaitingNavigationFromSession;
   let inferredPausedReason = pausedReasonFromSession;
@@ -619,6 +678,9 @@ export function useAgentRunController({
   const [foreignSession, setForeignSession] = useState<AgentSession | null>(
     null,
   );
+  const activeCodexRunId = session?.runKind === "codex" ? session.runId : undefined;
+  const refreshSequence = useRef(0);
+  const appliedRefresh = useRef(0);
 
   const {
     status,
@@ -669,10 +731,7 @@ export function useAgentRunController({
     return response.session as AgentSession;
   }, []);
 
-  const resolveSessionTarget = useCallback(async () => {
-    const currentActiveTabId = await getActiveTabId();
-    setActiveTabId(currentActiveTabId);
-
+  const readSessionTarget = useCallback(async (currentActiveTabId: number) => {
     let tabId = currentActiveTabId;
     let currentSession = await getSessionForTab(tabId);
 
@@ -685,14 +744,28 @@ export function useAgentRunController({
     }
 
     const liveTabId = currentSession.attachedTabId || tabId;
-    setAttachedTabId(liveTabId);
-
     return {
       tabId: liveTabId,
       session: currentSession,
       activeTabId: currentActiveTabId,
     };
   }, [getSessionForTab]);
+
+  const resolveSessionTarget = useCallback(async () => {
+    const currentActiveTabId = await getActiveTabId();
+    setActiveTabId(currentActiveTabId);
+    const target = await readSessionTarget(currentActiveTabId);
+    setAttachedTabId(target.tabId);
+    return target;
+  }, [readSessionTarget]);
+
+  const isCurrentCodexChat = useCallback(async (tabId: number, runId: string) => {
+    const target = await readSessionTarget(await getActiveTabId());
+    return target.tabId === tabId &&
+      target.session.runKind === "codex" &&
+      target.session.runId === runId &&
+      target.activeTabId === await getActiveTabId();
+  }, [readSessionTarget]);
 
   const handleAccessRequiredResponse = useCallback(
     (response: any, tabId: number) => {
@@ -719,11 +792,24 @@ export function useAgentRunController({
     [setStatus],
   );
 
-  const refreshSessionView = useCallback(async () => {
+  const refreshSessionView = useCallback(async (codexTarget?: CodexRunTarget) => {
+    const refreshId = ++refreshSequence.current;
     try {
-      setError(null);
+      const currentActiveTabId = await getActiveTabId();
+      const { tabId, session: nextSession } = await readSessionTarget(currentActiveTabId);
 
-      const { tabId, session: nextSession } = await resolveSessionTarget();
+      if (codexTarget && (
+        codexTarget.tabId !== tabId ||
+        nextSession.runKind !== "codex" ||
+        nextSession.runId !== codexTarget.runId
+      )) return;
+      if (currentActiveTabId !== await getActiveTabId() || refreshId < appliedRefresh.current) {
+        return;
+      }
+
+      appliedRefresh.current = refreshId;
+      setActiveTabId(currentActiveTabId);
+      setError(null);
 
       if (!sessionMatchesScope(nextSession, sessionScope)) {
         setSession(null);
@@ -740,7 +826,11 @@ export function useAgentRunController({
       setForeignSession(null);
       setSession(nextSession);
       setStatus(sessionStatusText(nextSession));
-      setEventLog(nextSession.events || []);
+      if (nextSession.runKind === "codex") {
+        setEventLog((current) => current.length ? [] : current);
+      } else {
+        setEventLog(nextSession.events || []);
+      }
       setAttachedTabId(nextSession.attachedTabId || tabId);
       setGoal(nextSession.goal || "");
 
@@ -750,13 +840,26 @@ export function useAgentRunController({
         setPreRunDisclosureOpened(true);
       }
     } catch (err: any) {
+      if (codexTarget || refreshId < appliedRefresh.current) return;
       setError(err?.message || String(err));
       setStatus(err?.message || "Failed to refresh session");
     }
-  }, [resolveSessionTarget, sessionScope, setError, setEventLog, setGoal, setStatus]);
+  }, [readSessionTarget, sessionScope, setError, setEventLog, setGoal, setStatus]);
 
   useEffect(() => {
     void refreshSessionView();
+  }, [refreshSessionView]);
+
+  useEffect(() => {
+    const handleCodexEvent = (message: any) => {
+      const event = message?.event;
+      if (message?.type !== "WEBGPT_AGENT_EVENT" || event?.runKind !== "codex" ||
+          !Number.isInteger(message.tabId) || typeof event.runId !== "string" || !event.runId) return;
+      void refreshSessionView({ tabId: message.tabId, runId: event.runId });
+    };
+
+    chrome.runtime.onMessage.addListener(handleCodexEvent);
+    return () => chrome.runtime.onMessage.removeListener(handleCodexEvent);
   }, [refreshSessionView]);
 
   useEffect(() => {
@@ -796,13 +899,13 @@ export function useAgentRunController({
 
   useEffect(() => {
     const lastEvent = eventLog[eventLog.length - 1] as AgentEvent | undefined;
-    if (!lastEvent) return;
+    if (!lastEvent || session?.runKind === "codex") return;
     if (foreignSession) {
       setEventLog([]);
       return;
     }
 
-    setSession((prev) => applyEventToSession(prev, lastEvent));
+    setSession((prev) => prev?.runKind === "codex" ? prev : applyEventToSession(prev, lastEvent));
 
     if (lastEvent.kind === "session_reset") {
       setAttachedTabId(null);
@@ -814,7 +917,7 @@ export function useAgentRunController({
     ) {
       setAttachedTabId(lastEvent.toTabId);
     }
-  }, [eventLog, foreignSession, setEventLog]);
+  }, [eventLog, foreignSession, session?.runKind, setEventLog]);
 
   useEffect(() => {
     if (session) {
@@ -823,8 +926,8 @@ export function useAgentRunController({
   }, [session, setStatus]);
 
   const startAgentAfterPreRunChecks = useCallback(
-    async (overrides: StartOverrides = {}) => {
-      const tabId = await ensureActiveTabId();
+    async (overrides: StartOverrides = {}, selectedTabId?: number) => {
+      const tabId = selectedTabId ?? (await ensureActiveTabId());
 
       const effectiveGoal = overrides.goal ?? goal ?? "";
       const effectiveArtifactFileName =
@@ -843,6 +946,7 @@ export function useAgentRunController({
           isTemplate: Boolean(overrides.isTemplate),
           surface: effectiveSurface,
           attachments: overrides.attachments || [],
+          plannerClient: overrides.plannerClient,
         },
         overrides.options,
       );
@@ -853,11 +957,16 @@ export function useAgentRunController({
         return response;
       }
 
+      if (response.result?.runKind === "codex" && response.result.runId) {
+        await refreshSessionView({ tabId, runId: response.result.runId });
+        return response;
+      }
+
       setAttachedTabId(tabId);
       setForeignSession(null);
       const outcome = response.result?.adapterMintOutcome;
       setSession((prev) => ({
-        ...(prev || {}),
+        ...(prev?.runKind === "codex" ? {} : prev || {}),
         goal: effectiveGoal,
         attachedTabId: tabId,
         surface: effectiveSurface,
@@ -875,6 +984,7 @@ export function useAgentRunController({
       ensureActiveTabId,
       goal,
       handleAccessRequiredResponse,
+      refreshSessionView,
       resolveStartSurface,
       startAgentRun,
     ],
@@ -898,6 +1008,7 @@ export function useAgentRunController({
           const response = await chrome.runtime.sendMessage({
             type: "WEBGPT_START_TEMPLATE_QUEUE",
             tabId,
+            plannerClient: "classic",
             goalTemplate: request.goalTemplate || "",
             inputSchema: request.inputSchema || [],
             inputValues: request.inputValues || {},
@@ -919,7 +1030,7 @@ export function useAgentRunController({
           setAttachedTabId(tabId);
           setForeignSession(null);
           setSession((prev) => ({
-            ...(prev || {}),
+            ...(prev?.runKind === "codex" ? {} : prev || {}),
             goal: result.item?.goal || request.goalTemplate || "",
             attachedTabId: tabId,
             surface: effectiveSurface,
@@ -952,7 +1063,8 @@ export function useAgentRunController({
 
   const handleStart = useCallback(
     async (overrides: StartOverrides = {}) => {
-      const tabId = await ensureActiveTabId();
+      const tabId = await getActiveTabId();
+      setActiveTabId(tabId);
       const surface = await resolveStartSurface(tabId, overrides.surface);
 
       if (surface === GOOGLE_SHEETS_SURFACE || surface === MICROSOFT_EXCEL_SURFACE) {
@@ -974,7 +1086,7 @@ export function useAgentRunController({
           };
         }
 
-        setPendingStartOverrides({ ...overrides, surface });
+        setPendingStartOverrides({ ...overrides, surface, plannerClient: "classic" });
         setPreRunSurface(surface);
         setPreRunDisclosureOpened(true);
         setStatus(
@@ -988,11 +1100,24 @@ export function useAgentRunController({
         };
       }
 
+      const requiresClassic =
+        overrides.plannerClient === "classic" ||
+        overrides.isTemplate ||
+        Boolean(overrides.artifactFileName ?? artifactFileName) ||
+        Object.keys(overrides.inputValues || {}).length > 0 ||
+        Boolean(overrides.attachments?.length);
+      if (!requiresClassic &&
+          !await readClassicPlannerPreference() &&
+          await isLocalCodexBrowserConfigured()) {
+        return startAgentAfterPreRunChecks({ ...overrides, surface }, tabId);
+      }
+
+      const classicStart = { ...overrides, surface, plannerClient: "classic" as const };
       const disclosureAccepted = await hasAcceptedPreRunDisclosure();
       const hasHostAccess = await hasWebGptHostAccess();
 
       if (!disclosureAccepted || !hasHostAccess) {
-        setPendingStartOverrides({ ...overrides, surface });
+        setPendingStartOverrides(classicStart);
         setPreRunSurface(surface);
         setPreRunDisclosureOpened(true);
         setStatus("Review WebGPT access before starting.");
@@ -1002,11 +1127,12 @@ export function useAgentRunController({
         };
       }
 
-      return startAgentAfterPreRunChecks({ ...overrides, surface });
+      return startAgentAfterPreRunChecks(classicStart, tabId);
     },
     [
-      ensureActiveTabId,
+      artifactFileName,
       resolveStartSurface,
+      setActiveTabId,
       setError,
       setStatus,
       startAgentAfterPreRunChecks,
@@ -1187,21 +1313,55 @@ export function useAgentRunController({
   const handleStop = useCallback(async () => {
     const tabId = attachedTabId ?? activeTabId ?? (await getActiveTabId());
 
+    if (activeCodexRunId && !await isCurrentCodexChat(tabId, activeCodexRunId)) return null;
     const response = await stopAgentRun(tabId);
 
     if (!response?.ok) return response;
 
-    setSession((prev) => ({
-      ...(prev || {}),
-      attachedTabId: tabId,
-      running: false,
-      awaitingNavigation: false,
-      pausedReason: "forced_stop",
-      stopRequested: false,
-    }));
+    if (response.runKind === "codex" && response.runId) {
+      await refreshSessionView({ tabId, runId: response.runId });
+      return response;
+    }
+
+    setSession((prev) => {
+      if (prev?.runKind === "codex") return prev;
+      return {
+        ...(prev || {}),
+        attachedTabId: tabId,
+        running: false,
+        awaitingNavigation: false,
+        pausedReason: "forced_stop",
+        stopRequested: false,
+      };
+    });
 
     return response;
-  }, [activeTabId, attachedTabId, stopAgentRun]);
+  }, [activeCodexRunId, activeTabId, attachedTabId, isCurrentCodexChat, refreshSessionView, stopAgentRun]);
+
+  const handleCodexSubmit = useCallback(async (text: string, messageId: string) => {
+    const runId = session?.runId;
+    const tabId = session?.attachedTabId ?? attachedTabId;
+    const promptId = session?.codexStatus === "awaiting_user" ? session.codexPrompt?.id : undefined;
+    const readyForMessage = session?.codexStatus === "idle" || session?.codexStatus === "paused_read_only";
+    if (session?.runKind !== "codex" || !runId || tabId == null || session.running || (!readyForMessage && !promptId)) return false;
+
+    return Boolean(await runAction("codexSend", async () => {
+      if (!await isCurrentCodexChat(tabId, runId)) throw new Error("Return to the chat's browser tab.");
+      const response = await chrome.runtime.sendMessage({
+        tabId,
+        runId,
+        text,
+        ...(promptId
+          ? { type: "WEBGPT_CODEX_ANSWER", promptId }
+          : { type: "WEBGPT_CODEX_SEND_MESSAGE", messageId }),
+      });
+      if (!response?.ok || response.runKind !== "codex" || response.runId !== runId) {
+        throw new Error(response?.error || "The Codex message could not be sent.");
+      }
+      await refreshSessionView({ tabId, runId });
+      return true;
+    }));
+  }, [attachedTabId, isCurrentCodexChat, refreshSessionView, runAction, session]);
 
   const handleRefresh = useCallback(async () => {
     try {
@@ -1316,15 +1476,22 @@ export function useAgentRunController({
   const handleReset = useCallback(async () => {
     const tabId = attachedTabId ?? activeTabId ?? (await getActiveTabId());
 
+    if (activeCodexRunId && !await isCurrentCodexChat(tabId, activeCodexRunId)) return null;
     const response = await resetAgentSession(tabId);
 
     if (!response?.ok) return response;
 
-    setSession(null);
-    setAttachedTabId(null);
+    appliedRefresh.current = ++refreshSequence.current;
+    if (activeCodexRunId) {
+      setArtifactFileName(null);
+      await refreshSessionView();
+    } else {
+      setSession(null);
+      setAttachedTabId(null);
+    }
 
     return response;
-  }, [activeTabId, attachedTabId, resetAgentSession]);
+  }, [activeCodexRunId, activeTabId, attachedTabId, isCurrentCodexChat, refreshSessionView, resetAgentSession]);
 
   const applyLaunchRequest = useCallback(
     (request: RunLaunchRequest) => {
@@ -1354,8 +1521,8 @@ export function useAgentRunController({
     autoStartLaunchRequest,
   });
 
-  const lastEvent = (eventLog[eventLog.length - 1] ||
-    null) as AgentEvent | null;
+  const visibleEvents = session?.runKind === "codex" ? session.events || [] : eventLog;
+  const lastEvent = (visibleEvents[visibleEvents.length - 1] || null) as AgentEvent | null;
 
   const { isRunning, isAwaitingNavigation, pausedReason } = useMemo(
     () => deriveEffectiveSessionState(session, lastEvent),
@@ -1364,12 +1531,12 @@ export function useAgentRunController({
 
   const awaitingConfirmation =
     pausedReason === "awaiting_success_confirmation" ||
-    (lastEvent?.kind === "paused" &&
+    (session?.runKind !== "codex" && lastEvent?.kind === "paused" &&
       lastEvent?.reason === "awaiting_success_confirmation");
 
   const awaitingHumanHint =
     pausedReason === "awaiting_human_hint" ||
-    (lastEvent?.kind === "paused" &&
+    (session?.runKind !== "codex" && lastEvent?.kind === "paused" &&
       lastEvent?.reason === "awaiting_human_hint");
 
   const hasGoal = Boolean(goal.trim());
@@ -1382,7 +1549,8 @@ export function useAgentRunController({
     !foreignSessionBlocksStart(foreignSession) &&
     busyAction !== "start";
 
-  const runHasStarted = isRunning || isAwaitingNavigation || busyAction === "start";
+  const openCodexChat = codexChatIsOpen(session);
+  const runHasStarted = isRunning || openCodexChat || isAwaitingNavigation || busyAction === "start";
 
   const canStop =
     runHasStarted && !session?.stopRequested && busyAction !== "stop";
@@ -1390,7 +1558,7 @@ export function useAgentRunController({
   const canRefresh = busyAction !== "refresh";
 
   const canAttach =
-    !isRunning && !isAwaitingNavigation && busyAction !== "attach";
+    !isRunning && !openCodexChat && !isAwaitingNavigation && busyAction !== "attach";
 
   const hasSessionToReset = Boolean(session || eventLog.length > 0);
 
@@ -1407,12 +1575,12 @@ export function useAgentRunController({
     attachedTabId,
     session,
 
-    status,
+    status: session?.runKind === "codex" ? sessionStatusText(session) : status,
     error,
     busyAction,
     hint,
     setHint,
-    eventLog,
+    eventLog: visibleEvents,
 
     lastEvent,
     isRunning,
@@ -1432,6 +1600,7 @@ export function useAgentRunController({
     handlePreRunDisclosureAccept,
     handlePreRunDisclosureCancel,
     handleStop,
+    handleCodexSubmit,
     handleRefresh,
     handleAttachToActiveTab,
     handleSendHint,

@@ -6,6 +6,7 @@ import {
 } from "../components/agent";
 
 import { ErrorAlert } from "../components/common";
+import { CodexChatPanel } from "../components/agent/CodexChatPanel";
 
 import type { RunLaunchRequest } from "../hooks/useAgentLaunchRequest";
 import { useAgentRunController } from "../controllers/useAgentRunController";
@@ -20,6 +21,7 @@ export default function RunAgentPage(props: RunAgentPageProps) {
     ...props,
     sessionScope: "home",
   });
+  const { session } = controller;
 
   return (
     <Stack className="run-page" gap="md">
@@ -33,7 +35,20 @@ export default function RunAgentPage(props: RunAgentPageProps) {
         onCancel={controller.handlePreRunDisclosureCancel}
       />
 
-      <AgentChatPanel
+      {session?.runKind === "codex" ? (
+        <CodexChatPanel
+          key={session.runId}
+          session={session}
+          activeTabId={controller.activeTabId}
+          status={controller.status}
+          busyAction={controller.busyAction}
+          canStop={controller.canStop}
+          canReset={controller.canReset}
+          onSend={controller.handleCodexSubmit}
+          onStop={() => void controller.handleStop()}
+          onReset={() => void controller.handleReset()}
+        />
+      ) : <AgentChatPanel
         goal={controller.goal}
         setGoal={controller.setGoal}
         activeTabId={controller.activeTabId}
@@ -57,7 +72,7 @@ export default function RunAgentPage(props: RunAgentPageProps) {
         onSendHint={() => void controller.handleSendHint()}
         onAcceptSuccess={() => void controller.handleAcceptSuccess()}
         onRejectSuccess={() => void controller.handleRejectSuccess()}
-      />
+      />}
     </Stack>
   );
 }

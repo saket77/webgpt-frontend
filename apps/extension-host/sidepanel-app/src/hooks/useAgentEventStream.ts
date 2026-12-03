@@ -40,7 +40,8 @@ export function useAgentEventStream({
 
       if (message.type === "WEBGPT_AGENT_EVENT") {
         const event = message.event;
-        if (!event) return;
+        // The run controller reloads Codex events from the bound tab's session.
+        if (!event || event.runKind === "codex") return;
 
         setEvents((prev) => [...prev, event]);
 

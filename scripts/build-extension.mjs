@@ -1,13 +1,21 @@
 #!/usr/bin/env node
 
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { createRequire } from "node:module";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  PAGE_RUNTIME_ADAPTER_SCRIPT_FILES,
+  PAGE_RUNTIME_PRELUDE_SCRIPT_FILES,
+  PAGE_RUNTIME_TAIL_SCRIPT_FILES,
+} from "../packages/page-runtime/src/layers.js";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const extensionRoot = path.join(repoRoot, "apps", "extension-host");
 const distDir = path.join(extensionRoot, "dist-extension");
+const resolveExtensionModule = createRequire(path.join(extensionRoot, "package.json"));
 const localBenchModule = "background/settings/localBenchConfig.js";
 
 function run(command, args, options = {}) {
@@ -75,6 +83,9 @@ async function main() {
     path.join(extensionRoot, "src", "background"),
     path.join(distDir, "background"),
   );
+  const acornDist = path.dirname(resolveExtensionModule.resolve("acorn"));
+  copyFile(path.join(acornDist, "acorn.mjs"), path.join(distDir, "background", "vendor", "acorn.mjs"));
+  copyFile(path.join(acornDist, "..", "LICENSE"), path.join(distDir, "background", "vendor", "acorn-LICENSE"));
 
   copyFiltered(
     path.join(repoRoot, "packages", "controller-core", "src"),
@@ -111,9 +122,19 @@ async function main() {
   const pageRuntime = JSON.parse(fs.readFileSync(
     path.join(repoRoot, "packages", "page-runtime", "package.json"), "utf8",
   ));
+  const runtimeDigest = createHash("sha256").update([
+    ...PAGE_RUNTIME_PRELUDE_SCRIPT_FILES,
+    ...Object.values(PAGE_RUNTIME_ADAPTER_SCRIPT_FILES),
+    ...PAGE_RUNTIME_TAIL_SCRIPT_FILES,
+  ].map(file => fs.readFileSync(path.join(distDir, file), "utf8")).join("\n;\n")).digest("hex");
   rewriteDistImport("background/runtime/contentScriptFiles.js", [
+    ["@webgpt-mundhada/page-runtime/layers", "../page-runtime/layers.js"],
     ["@webgpt-mundhada/page-runtime", "../page-runtime/manifest.js"],
     ['export const PAGE_RUNTIME_VERSION = "";', `export const PAGE_RUNTIME_VERSION = ${JSON.stringify(pageRuntime.version)};`],
+    ['export const PAGE_RUNTIME_DIGEST = "";', `export const PAGE_RUNTIME_DIGEST = ${JSON.stringify(runtimeDigest)};`],
+  ]);
+  rewriteDistImport("background/runtime/codexPageRuntime.js", [
+    ['from "acorn"', 'from "../vendor/acorn.mjs"'],
   ]);
   rewriteDistImport("background/runtime/surfaces.js", [
     ["@webgpt/controller-core", "../controller-core/index.js"],

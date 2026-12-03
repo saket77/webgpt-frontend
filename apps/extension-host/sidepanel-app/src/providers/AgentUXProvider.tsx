@@ -11,6 +11,7 @@ import {
 import {
   useAgentActions,
   type AgentRunResult,
+  type AgentStopResponse,
   type StartAgentRequest,
 } from "../hooks/useAgentActions";
 import { useAgentEventStream } from "../hooks/useAgentEventStream";
@@ -81,7 +82,7 @@ type AgentUXContextValue = {
     fn: () => Promise<T>,
     options?: {
       pendingStatus?: string;
-      successStatus?: string;
+      successStatus?: string | ((result: T) => string | undefined);
       errorStatus?: string;
     },
   ) => Promise<T | null>;
@@ -101,7 +102,7 @@ type AgentUXContextValue = {
       pendingStatus?: string;
       successStatus?: string;
     },
-  ) => Promise<WorkerResponse | null>;
+  ) => Promise<AgentStopResponse | null>;
 
   acceptAgentSuccess: (
     tabId?: number | null,
@@ -188,7 +189,7 @@ export function AgentUXProvider({ children }: { children: ReactNode }) {
       fn: () => Promise<T>,
       options: {
         pendingStatus?: string;
-        successStatus?: string;
+        successStatus?: string | ((result: T) => string | undefined);
         errorStatus?: string;
       } = {},
     ): Promise<T | null> => {
@@ -202,9 +203,11 @@ export function AgentUXProvider({ children }: { children: ReactNode }) {
 
         const result = await fn();
 
-        if (options.successStatus) {
-          setStatus(options.successStatus);
-        }
+        const successStatus =
+          typeof options.successStatus === "function"
+            ? options.successStatus(result)
+            : options.successStatus;
+        if (successStatus) setStatus(successStatus);
 
         return result;
       } catch (err) {
@@ -241,12 +244,16 @@ export function AgentUXProvider({ children }: { children: ReactNode }) {
             throw new Error(response?.error || "Failed to start agent.");
           }
 
-          setIsRunning(!response.result?.adapterMintOutcome);
+          if (response.result?.runKind !== "codex") {
+            setIsRunning(!response.result?.adapterMintOutcome);
+          }
           return response;
         },
         {
           pendingStatus: options.pendingStatus || "Starting agent...",
-          successStatus: options.successStatus || "Agent started.",
+          successStatus: (response) => response.result?.runKind === "codex"
+            ? undefined
+            : options.successStatus || "Agent started.",
         },
       );
     },
@@ -275,7 +282,9 @@ export function AgentUXProvider({ children }: { children: ReactNode }) {
         },
         {
           pendingStatus: options.pendingStatus || "Stop requested...",
-          successStatus: options.successStatus || "Stop requested.",
+          successStatus: (response) => response.runKind === "codex"
+            ? undefined
+            : options.successStatus || "Stop requested.",
         },
       );
     },

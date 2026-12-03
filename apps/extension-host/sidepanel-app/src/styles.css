@@ -133,6 +133,105 @@ body {
   overflow-wrap: anywhere;
 }
 
+.codex-transcript .user-message {
+  align-self: flex-end;
+  border-radius: 18px 8px 18px 18px;
+}
+
+.codex-activity-log {
+  flex: 0 0 auto;
+  padding: 0 18px;
+  border-bottom: 1px solid #eeeae4;
+  background: #fffefd;
+  color: #19171d;
+}
+
+.codex-activity-summary {
+  padding: 8px 0 10px;
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.codex-activity-heading {
+  font-weight: 700;
+}
+
+.codex-activity-current {
+  display: block;
+  margin-top: 5px;
+}
+
+.codex-activity-list {
+  max-height: min(28vh, 220px);
+  margin: 0;
+  padding: 0 8px 8px 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  list-style: none;
+}
+
+.codex-activity-row {
+  padding: 8px 0;
+  border-top: 1px solid #eeeae4;
+}
+
+.codex-activity-entry {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.codex-activity-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 8px;
+  color: #595563;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.codex-activity-entry[data-phase="started"] .codex-activity-phase {
+  color: #6230bd;
+}
+
+.codex-activity-entry[data-phase="failed"] .codex-activity-phase {
+  color: #b61d3c;
+}
+
+.codex-activity-entry[data-phase="completed"] .codex-activity-phase {
+  color: #047857;
+}
+
+.codex-activity-label {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.codex-activity-detail {
+  color: #595563;
+  font-size: 12px;
+}
+
+.codex-activity-current :is(.codex-activity-label, .codex-activity-detail) {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.codex-timeline {
+  color: #595563;
+  overflow-wrap: anywhere;
+}
+
+.codex-timeline summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+}
+
 .empty-state {
   padding: 22px 8px;
   color: #19171d;

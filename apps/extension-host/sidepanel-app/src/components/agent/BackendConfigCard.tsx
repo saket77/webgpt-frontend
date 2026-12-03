@@ -5,6 +5,7 @@ import {
   Code,
   Group,
   Stack,
+  Switch,
   Text,
   TextInput,
 } from "@mantine/core";
@@ -22,6 +23,8 @@ export function BackendConfigCard() {
     hasOverride,
     hasUnsavedChanges,
     supportsLocalMint,
+    preferClassic,
+    updatePlannerPreference,
     refreshConfig,
     saveConfig,
     useLocalhostConfig: setLocalhostConfig,
@@ -115,6 +118,16 @@ export function BackendConfigCard() {
             Reset To Default
           </Button>
         </Group>
+
+        {config?.codexBrowserLocal && (
+          <Switch
+            label="Use Classic planner"
+            description="Applies to new local browser runs."
+            checked={preferClassic}
+            onChange={(event) => void updatePlannerPreference(event.currentTarget.checked)}
+            disabled={isBusy}
+          />
+        )}
 
         {config?.mintTokenProvisioned && (
           <Text size="xs" c="dimmed" role="status">Local mint configured</Text>

@@ -2,6 +2,7 @@ import { ensureHydrated } from "./state/sessionStore.js";
 import {
   getBackendConfiguration,
   resetStoredBackendBaseUrl,
+  resolveBackendBaseUrl,
   setStoredBackendBaseUrl,
   setStoredLocalMintToken,
 } from "./settings/backendConfig.js";
@@ -21,6 +22,15 @@ import {
   resetStoredMyInfoConfig,
   setStoredMyInfoConfig,
 } from "./settings/myInfoConfig.js";
+import {
+  codexBrowserSocketUrl,
+  isCodexBrowserRun,
+  resetCodexBrowserRun,
+  restoreCodexBrowserSession,
+  sendCodexChat,
+  startCodexBrowserRun,
+  stopCodexBrowserRun,
+} from "./runtime/codexBrowser.js";
 import {
   resetSession,
   requestStop,
@@ -55,30 +65,74 @@ async function getActiveTabId() {
   return tab.id;
 }
 
+function isSidePanel(sender) {
+  return sender?.id === chrome.runtime.id &&
+    sender?.url?.split(/[?#]/u, 1)[0] === chrome.runtime.getURL("sidepanel.html");
+}
+
+async function getCodexBackendForStart(message) {
+  if (message.plannerClient !== undefined && !["codex", "classic"].includes(message.plannerClient)) {
+    throw new Error("Unknown WebGPT planner client.");
+  }
+  if (message.plannerClient === "classic") return null;
+  const requireCodex = message.plannerClient === "codex";
+  if (message.isTemplate || message.artifactFileName || Object.keys(message.inputValues || {}).length > 0 ||
+      message.attachments?.length || message.profileAttachments?.length) {
+    if (requireCodex) throw new Error("Codex requires a text goal without saved inputs or attachments.");
+    return null;
+  }
+  const baseUrl = await resolveBackendBaseUrl();
+  const surface = message.surface || (await detectSurfaceForTab(message.tabId))?.surface;
+  if (codexBrowserSocketUrl(baseUrl) && surface === "browser_dom") return baseUrl;
+  if (requireCodex) throw new Error("Codex requires a local WebGPT backend and a browser tab.");
+  return null;
+}
+
 export function registerMessageHandlers() {
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     (async () => {
       await ensureHydrated();
 
       if (message?.type === "WEBGPT_GET_SESSION") {
+        if (await isCodexBrowserRun(message.tabId)) {
+          if (!isSidePanel(sender)) throw new Error("Open the WebGPT side panel to view this run.");
+          await restoreCodexBrowserSession(message.tabId);
+        }
         const session = await getSessionState(message.tabId);
         sendResponse({ ok: true, session });
         return;
       }
 
       if (message?.type === "WEBGPT_RESET_SESSION") {
+        if (await isCodexBrowserRun(message.tabId)) {
+          if (!isSidePanel(sender)) throw new Error("Open the WebGPT side panel to reset this run.");
+          sendResponse(await resetCodexBrowserRun(message.tabId));
+          return;
+        }
         const result = await resetSession(message.tabId);
         sendResponse(result);
         return;
       }
 
       if (message?.type === "WEBGPT_STOP_AGENT") {
+        if (await isCodexBrowserRun(message.tabId)) {
+          if (!isSidePanel(sender)) throw new Error("Open the WebGPT side panel to stop this run.");
+          sendResponse(await stopCodexBrowserRun(message.tabId));
+          return;
+        }
         const result = await requestStop(message.tabId);
         sendResponse(result);
         return;
       }
 
       if (message?.type === "WEBGPT_START_AGENT") {
+        const codexBackend = await getCodexBackendForStart(message);
+        if (codexBackend) {
+          if (!isSidePanel(sender)) throw new Error("Start Codex from the WebGPT side panel.");
+          const result = await startCodexBrowserRun(message.tabId, message.goal, codexBackend);
+          sendResponse({ ok: true, result });
+          return;
+        }
         const myInfo = await getMyInfoRunSnapshot();
         const result = await startAgent(
           message.tabId,
@@ -92,6 +146,19 @@ export function registerMessageHandlers() {
           message.attachments || [],
         );
         sendResponse({ ok: true, result });
+        return;
+      }
+
+      if (message?.type === "WEBGPT_CODEX_SEND_MESSAGE" || message?.type === "WEBGPT_CODEX_ANSWER") {
+        if (!isSidePanel(sender)) throw new Error("Use the WebGPT side panel to continue this run.");
+        const answering = message.type === "WEBGPT_CODEX_ANSWER";
+        if (answering && (typeof message.promptId !== "string" || !message.promptId)) {
+          throw new Error("The Codex prompt is no longer active.");
+        }
+        sendResponse(await sendCodexChat(message.tabId, message.runId, {
+          text: message.text,
+          ...(answering ? { promptId: message.promptId } : { messageId: message.messageId }),
+        }));
         return;
       }
 
@@ -146,7 +213,10 @@ export function registerMessageHandlers() {
 
       if (message?.type === "WEBGPT_GET_BACKEND_CONFIG") {
         const config = await getBackendConfiguration();
-        sendResponse({ ok: true, config });
+        sendResponse({
+          ok: true,
+          config: { ...config, codexBrowserLocal: Boolean(codexBrowserSocketUrl(config.baseUrl)) },
+        });
         return;
       }
 
@@ -163,8 +233,7 @@ export function registerMessageHandlers() {
       }
 
       if (message?.type === "WEBGPT_SET_LOCAL_MINT_TOKEN") {
-        if (sender?.id !== chrome.runtime.id ||
-            sender?.url?.split(/[?#]/u, 1)[0] !== chrome.runtime.getURL("sidepanel.html")) {
+        if (!isSidePanel(sender)) {
           throw new Error("Open WebGPT Settings to manage the local mint token.");
         }
         const config = await setStoredLocalMintToken({
@@ -242,6 +311,9 @@ export function registerMessageHandlers() {
       }
 
       if (message?.type === "WEBGPT_ATTACH_TO_TAB") {
+        if (await isCodexBrowserRun(message.tabId)) {
+          throw new Error("This Codex run is bound to the tab it started in.");
+        }
         const result = await attachSessionToTab(
           message.tabId,
           message.targetTabId,
@@ -251,6 +323,9 @@ export function registerMessageHandlers() {
       }
 
       if (message?.type === "WEBGPT_ATTACH_TO_ACTIVE_TAB") {
+        if (await isCodexBrowserRun(message.tabId)) {
+          throw new Error("This Codex run is bound to the tab it started in.");
+        }
         const activeTabId = await getActiveTabId();
         const result = await attachSessionToTab(message.tabId, activeTabId);
         sendResponse({ ok: true, result });

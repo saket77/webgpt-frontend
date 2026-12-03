@@ -200,7 +200,7 @@ test("an explicit Authorization header takes precedence over accessToken", async
   assert.equal(request.headers.Authorization, undefined);
 });
 
-test("legacy calls keep their existing route, body, response, and default headers", async () => {
+test("legacy calls select Classic and keep their existing route, response, and headers", async () => {
   const calls = [];
   const client = createWebGptApiClient({
     baseUrl: "https://backend.example.test/",
@@ -227,6 +227,7 @@ test("legacy calls keep their existing route, body, response, and default header
     "Content-Type": "application/json",
   });
   assert.deepEqual(JSON.parse(calls[0][1].body), {
+    plannerClient: "classic",
     goal: "Read the page",
     inputValues: {},
     isTemplateRun: false,

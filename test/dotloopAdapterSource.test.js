@@ -24,9 +24,9 @@ test("Dotloop adapter is injected before state extraction", async () => {
   assert.ok(dotloopIndex < extractIndex, "Dotloop adapter must load before extraction");
 });
 
-test("Dotloop document reading does not add Chrome debugger permission", () => {
-  const manifest = JSON.parse(readSource("apps/extension-host/src/manifest.json"));
-  assert.ok(!manifest.permissions.includes("debugger"));
+test("Dotloop document reading does not use the Chrome debugger", () => {
+  const source = readSource("packages/page-runtime/src/content-scripts/adapters/dotloop.js");
+  assert.doesNotMatch(source, /chrome\.debugger/u);
 });
 
 test("Dotloop adapter exposes connector tools from enhanced document and modal state", () => {

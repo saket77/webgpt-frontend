@@ -1,6 +1,7 @@
 /* eslint-disable react-hooks/set-state-in-effect */
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { sendToWorker } from "./useSavedArtifacts";
+import { readClassicPlannerPreference, writeClassicPlannerPreference } from "./useAgentActions";
 
 type BackendConfiguration = {
   baseUrl: string;
@@ -9,6 +10,7 @@ type BackendConfiguration = {
   defaultBaseUrl: string;
   mintTokenConfigured: boolean;
   mintTokenProvisioned?: boolean;
+  codexBrowserLocal?: boolean;
 };
 
 type BackendConfigurationResponse = {
@@ -17,7 +19,7 @@ type BackendConfigurationResponse = {
   config?: BackendConfiguration;
 };
 
-type LoadingAction = "refresh" | "save" | "reset" | "localhost" | "saveMint" | "removeMint" | null;
+type LoadingAction = "refresh" | "save" | "reset" | "localhost" | "saveMint" | "removeMint" | "planner" | null;
 
 function getErrorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
@@ -35,11 +37,20 @@ function supportsLocalMint(baseUrl?: string) {
   }
 }
 
+async function readBackendConfiguration() {
+  const response = await sendToWorker<BackendConfigurationResponse>({ type: "WEBGPT_GET_BACKEND_CONFIG" });
+  if (!response?.ok || !response.config) {
+    throw new Error(response?.error || "Failed to load backend config.");
+  }
+  return response.config;
+}
+
 export function useBackendConfiguration() {
   const [config, setConfig] = useState<BackendConfiguration | null>(null);
   const [draftBaseUrl, setDraftBaseUrl] = useState("");
   const [draftMintToken, setDraftMintToken] = useState("");
   const [error, setError] = useState("");
+  const [preferClassic, setPreferClassic] = useState(false);
   const [loadingAction, setLoadingAction] = useState<LoadingAction>(null);
 
   const applyConfig = useCallback((nextConfig: BackendConfiguration) => {
@@ -49,20 +60,25 @@ export function useBackendConfiguration() {
     setError("");
   }, []);
 
+  const applyMutationConfig = useCallback(async (nextConfig: BackendConfiguration) => {
+    const config = nextConfig.codexBrowserLocal === undefined
+      ? await readBackendConfiguration()
+      : nextConfig;
+    applyConfig(config);
+    return config;
+  }, [applyConfig]);
+
   const refreshConfig = useCallback(async () => {
     try {
       setLoadingAction("refresh");
 
-      const response = await sendToWorker<BackendConfigurationResponse>({
-        type: "WEBGPT_GET_BACKEND_CONFIG",
-      });
-
-      if (!response?.ok || !response.config) {
-        throw new Error(response?.error || "Failed to load backend config.");
-      }
-
-      applyConfig(response.config);
-      return response.config;
+      const [nextConfig, storedPreference] = await Promise.all([
+        readBackendConfiguration(),
+        readClassicPlannerPreference(),
+      ]);
+      applyConfig(nextConfig);
+      setPreferClassic(storedPreference);
+      return nextConfig;
     } catch (nextError) {
       setError(getErrorMessage(nextError));
       return null;
@@ -70,6 +86,19 @@ export function useBackendConfiguration() {
       setLoadingAction(null);
     }
   }, [applyConfig]);
+
+  const updatePlannerPreference = useCallback(async (value: boolean) => {
+    setLoadingAction("planner");
+    setError("");
+    try {
+      await writeClassicPlannerPreference(value);
+      setPreferClassic(value);
+    } catch (nextError) {
+      setError(getErrorMessage(nextError));
+    } finally {
+      setLoadingAction(null);
+    }
+  }, []);
 
   const saveConfig = useCallback(async (baseUrl = draftBaseUrl) => {
     try {
@@ -84,15 +113,14 @@ export function useBackendConfiguration() {
         throw new Error(response?.error || "Failed to save backend config.");
       }
 
-      applyConfig(response.config);
-      return response.config;
+      return await applyMutationConfig(response.config);
     } catch (nextError) {
       setError(getErrorMessage(nextError));
       return null;
     } finally {
       setLoadingAction(null);
     }
-  }, [applyConfig, draftBaseUrl]);
+  }, [applyMutationConfig, draftBaseUrl]);
 
   const useLocalhostConfig = useCallback(async () => {
     try {
@@ -107,15 +135,14 @@ export function useBackendConfiguration() {
         throw new Error(response?.error || "Failed to save backend config.");
       }
 
-      applyConfig(response.config);
-      return response.config;
+      return await applyMutationConfig(response.config);
     } catch (nextError) {
       setError(getErrorMessage(nextError));
       return null;
     } finally {
       setLoadingAction(null);
     }
-  }, [applyConfig]);
+  }, [applyMutationConfig]);
 
   const resetConfig = useCallback(async () => {
     try {
@@ -129,15 +156,14 @@ export function useBackendConfiguration() {
         throw new Error(response?.error || "Failed to reset backend config.");
       }
 
-      applyConfig(response.config);
-      return response.config;
+      return await applyMutationConfig(response.config);
     } catch (nextError) {
       setError(getErrorMessage(nextError));
       return null;
     } finally {
       setLoadingAction(null);
     }
-  }, [applyConfig]);
+  }, [applyMutationConfig]);
 
   const updateMintToken = useCallback(async (token: string) => {
     if (!config || !supportsLocalMint(config.baseUrl)) return null;
@@ -152,8 +178,7 @@ export function useBackendConfiguration() {
       if (!response?.ok || !response.config) {
         throw new Error(response?.error || "Failed to update the local mint token.");
       }
-      applyConfig(response.config);
-      return response.config;
+      return await applyMutationConfig(response.config);
     } catch (nextError) {
       setError(getErrorMessage(nextError));
       return null;
@@ -161,7 +186,7 @@ export function useBackendConfiguration() {
       setDraftMintToken("");
       setLoadingAction(null);
     }
-  }, [applyConfig, config]);
+  }, [applyMutationConfig, config]);
 
   useEffect(() => {
     void refreshConfig();
@@ -184,6 +209,8 @@ export function useBackendConfiguration() {
     hasOverride,
     hasUnsavedChanges,
     supportsLocalMint: supportsLocalMint(config?.baseUrl),
+    preferClassic,
+    updatePlannerPreference,
     refreshConfig,
     saveConfig,
     useLocalhostConfig,

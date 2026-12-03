@@ -382,6 +382,7 @@ export function createWebGptApiClient({
       profileAttachments = [],
     }) {
       const json = await postJsonToApi(`/runs/start-command`, {
+        plannerClient: "classic",
         goal,
         inputValues,
         isTemplateRun,
@@ -415,6 +416,7 @@ export function createWebGptApiClient({
       myInfo = null,
     }) {
       const json = await postJsonToApi(`/template-runs/start-command`, {
+        plannerClient: "classic",
         goalTemplate,
         inputSchema,
         inputValues,
