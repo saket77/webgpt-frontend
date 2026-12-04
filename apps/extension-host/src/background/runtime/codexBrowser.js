@@ -52,9 +52,12 @@ const readOnlyCdpMethods = new Set([
   "Page.getLayoutMetrics",
 ]);
 const readOnlyHostMethods = new Set([
-  "observe", "capture_screenshot", "recover_verification", "inspect_verification", "verify_workflow",
+  "observe", "inspect_document", "capture_screenshot", "recover_verification", "inspect_verification", "verify_workflow",
 ]);
 const writePauseError = "The tab is connected in read-only mode while WebGPT checks the previous action.";
+const previewErrorCodes = new Set([
+  "ADAPTER_PREVIEW_TARGET_MISMATCH", "ADAPTER_PREVIEW_SCOPE_MISMATCH", "ADAPTER_PREVIEW_OBSERVATION_STALE",
+]);
 const allowedEvents = new Set([
   "Page.lifecycleEvent",
   "Page.navigatedWithinDocument",
@@ -440,6 +443,7 @@ async function executeHostCommand(run, { id, method, params }) {
   } catch (error) {
     if (error.uncertain === true) run.uncertain = true;
     if (!run.finished) send(run, { type: "host_result", id, error: error.message,
+      ...(method === "verify_candidate" && previewErrorCodes.has(error.code) && { errorCode: error.code }),
       ...(error.uncertain === true && { uncertain: true }) });
   } finally {
     if (mayMutate) run.pendingEffects -= 1;

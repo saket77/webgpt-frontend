@@ -9,6 +9,7 @@ import {
 import {
   assertScopedAdapterSource, validAdapterId, validCapabilityId, validOperationName,
 } from "./codexArtifactPolicy.js";
+import { accessibleControls, inspectionRequest, inspectVisibleDocument } from "./codexDocumentInspection.js";
 import {
   blockedTeachingWrite, checkBlockers, checkEvidence, plannedWrites, readChecks, readData, runScopedTool, verificationChecks,
 } from "./codexVerification.js";
@@ -438,6 +439,49 @@ export function createCodexPageRuntime({
     return { data, mimeType: "image/jpeg" };
   }
 
+  async function inspectDocument(params) {
+    const options = inspectionRequest(params);
+    const target = current;
+    const before = await checkDocument(target);
+    const storage = local(target);
+    const saved = storage.observation;
+    const binding = { tabId: target.tabId, documentId: before.documentId, url: before.url };
+    const compatible = saved?.binding.documentId === binding.documentId && saved.binding.url === binding.url;
+    const controls = compatible ? (saved.state.controls || []).slice(0, 500).flatMap(({ id, selector, visible, enabled }) =>
+      typeof id === "string" && typeof selector === "string" && selector.length <= 500 && visible !== false && enabled !== false
+        ? [{ id, selector }] : []) : [];
+    storage.inspectionWorld ??= makeWorld(target).catch(error => {
+      storage.inspectionWorld = undefined;
+      throw error;
+    });
+    let inspection;
+    try {
+      inspection = await evaluate(target, await storage.inspectionWorld,
+        `(${inspectVisibleDocument})(${JSON.stringify({ ...options, controls })})`);
+    } catch (error) {
+      storage.inspectionWorld = undefined;
+      if (!options.accessibility) throw error;
+      inspection = { elements: [], examined: 0, truncated: false, documentInspectionUnavailable: true };
+    }
+    if (inspection?.invalidSelector) throw new Error("The document inspection CSS selector is invalid.");
+    if (!Array.isArray(inspection?.elements)) throw new Error("Chrome could not inspect the selected document.");
+    if (options.accessibility) {
+      try {
+        const { nodes } = await sendCommand(target, "Accessibility.getFullAXTree", { frameId: target.frameId });
+        if (!Array.isArray(nodes)) throw new Error("Chrome did not return an accessibility tree.");
+        inspection.accessibility = accessibleControls(nodes, options.query, options.limit);
+      } catch {
+        inspection.accessibilityUnavailable = true;
+      }
+    }
+    const after = await checkDocument(target);
+    if (target !== current || after.documentId !== binding.documentId || after.url !== binding.url) {
+      throw new Error("The selected browser document changed during inspection.");
+    }
+    if (compatible) binding.observationId = saved.binding.observationId;
+    return { binding, ...inspection };
+  }
+
   async function mount(target, source, label) {
     const [prelude, tail] = await loadLayers();
     const contextId = await makeWorld(target);
@@ -725,6 +769,7 @@ export function createCodexPageRuntime({
     async handle(method, params = {}) {
       if (method === "check_candidate_source") return checkCandidateSource(params);
       if (method === "capture_screenshot") return captureScreenshot();
+      if (method === "inspect_document") return inspectDocument(params);
       if (method === "recover_verification") return recoverVerification(params.operationId);
       if (["run_actions", "verify_candidate", "open_verification", "load_adapter", "unload_adapter"].includes(method)) {
         pendingRecovery = undefined;
@@ -762,11 +807,15 @@ export function createCodexPageRuntime({
         return observe();
       }
       if (method === "verify_candidate") {
-        if (current !== primary) throw new Error("Candidate preview must use the selected tab.");
+        if (current !== primary) {
+          throw new CandidateLoadError("preconditions", "ADAPTER_PREVIEW_TARGET_MISMATCH",
+            "Candidate preview must use the selected tab.");
+        }
         const { candidate: reviewed, scope, acceptance, navigation } = params;
         if (!reviewed || !scope || reviewed.origin !== scope.origin || reviewed.adapterId !== scope.adapterId ||
             reviewed.requiredCapability !== scope.requiredCapability || reviewed.requiredToolName !== scope.requiredToolName) {
-          throw new Error("The reviewed candidate does not match the approved mint scope.");
+          throw new CandidateLoadError("preconditions", "ADAPTER_PREVIEW_SCOPE_MISMATCH",
+            "The reviewed candidate does not match the approved mint scope.");
         }
         const candidate = { ...reviewed, pathPrefix: scope.pathPrefix, startPath: scope.startPath,
           allowedTools: scope.allowedTools, allowedEffects: scope.allowedEffects };
@@ -774,7 +823,8 @@ export function createCodexPageRuntime({
         const storage = local(current);
         const start = storage.observation?.binding;
         if (!start || (params.observationId && start.observationId !== params.observationId)) {
-          throw new Error("Candidate preview requires the current browser observation.");
+          throw new CandidateLoadError("preconditions", "ADAPTER_PREVIEW_OBSERVATION_STALE",
+            "Candidate preview requires the current browser observation.");
         }
         storage.observation = null;
         let result;
@@ -785,10 +835,15 @@ export function createCodexPageRuntime({
         } catch (error) {
           const known = error instanceof CandidateLoadError;
           const code = known ? error.code : "ADAPTER_CANDIDATE_UNAVAILABLE";
-          return { verification: verificationReceipt(candidate, {
+          const verification = verificationReceipt(candidate, {
             status: "failed", code, reason: code, checks: [],
             ...(known ? { stage: error.stage, observed: error.message } : {}),
-          }), ...await observe() };
+          });
+          try {
+            return { ...await observe(), verification };
+          } catch {
+            return { verification, postObservationUnavailable: true };
+          }
         }
         if (result.verification.status === "passed") preview = definition;
         const verification = verificationReceipt(candidate, result.verification);

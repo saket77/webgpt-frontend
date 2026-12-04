@@ -212,6 +212,14 @@ test("hosted startup preloads metadata without attaching, then uses scoped regis
   await until(() => socket.sent.length > 1);
   assert.deepEqual(socket.sent[1], { type: "cdp_result", id: 1, error: "This browser operation requires the WebGPT host." });
   assert.equal(calls.length, browserCommandCount);
+
+  socket.receive({ type: "host", id: 2, method: "verify_candidate", params: {} });
+  await until(() => socket.sent.some(message => message.id === 2));
+  assert.deepEqual(socket.sent.find(message => message.id === 2), {
+    type: "host_result", id: 2, errorCode: "ADAPTER_PREVIEW_SCOPE_MISMATCH",
+    error: "The reviewed candidate does not match the approved mint scope.",
+  });
+  assert.equal(calls.length, browserCommandCount);
 });
 
 test("hosted Chrome checks the connection grant before attaching", async t => {
