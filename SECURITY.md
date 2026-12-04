@@ -31,7 +31,7 @@ Security-sensitive areas include:
 
 ## Browserbase Credentials And Logs
 
-Live Browserbase runs require `BROWSERBASE_API_KEY` and `BROWSERBASE_PROJECT_ID`. Store these in shell environment variables or ignored `.env.local` files. Do not commit Browserbase credentials.
+Classic Browserbase runs use `BROWSERBASE_API_KEY` and `BROWSERBASE_PROJECT_ID`. The local Codex CLI attaches using `BROWSERBASE_CONNECT_URL`, which grants access to an existing browser session. Keep all three in shell environment variables or ignored `.env.local` files. The Codex CLI binds to a single HTTPS document and checks it before and after operations.
 
 Browserbase Live View URLs can expose active browser activity for the current session. Treat them as sensitive debugging links.
 

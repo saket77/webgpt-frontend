@@ -13,6 +13,7 @@ import {
   blockedTeachingWrite, checkBlockers, checkEvidence, plannedWrites, readChecks, readData, runScopedTool, verificationChecks,
 } from "./codexVerification.js";
 
+export const codexHostTransportVersion = 1;
 export const runtimeIdentity = Object.freeze({
   runtimeAbi: "webgpt-page-runtime-iife-v1",
   runtimeVersion: PAGE_RUNTIME_VERSION,
@@ -22,8 +23,7 @@ const FILE_SEPARATOR = "\n;\n";
 const MAX_ADAPTER_SOURCE_BYTES = 160_000;
 const MAX_SCREENSHOT_BASE64 = 1024 * 1024;
 const genericActions = new Set(["click", "fill", "press", "scroll", "wait", "extract", "goto"]);
-let bundledLayers;
-let bundledAdapterLayer;
+const layerLoaders = new WeakMap();
 
 class CandidateLoadError extends Error {
   constructor(stage, code, message) {
@@ -59,32 +59,47 @@ function checkCandidateSource(params) {
   }
 }
 
-async function readBundledLayer(files) {
-  const sources = await Promise.all(files.map(async file => {
-    const response = await fetch(chrome.runtime.getURL(file));
-    if (!response.ok) throw new Error("The bundled page runtime could not load.");
-    return response.text();
-  }));
-  return sources.join(FILE_SEPARATOR);
+function sendChromeCommand(target, method, params = {}) {
+  return chrome.debugger.sendCommand({ tabId: target.tabId }, method, params);
 }
 
-async function loadLayers() {
-  bundledLayers ||= Promise.all([
-    readBundledLayer(PAGE_RUNTIME_PRELUDE_SCRIPT_FILES),
-    readBundledLayer(PAGE_RUNTIME_TAIL_SCRIPT_FILES),
-  ]).catch(error => {
-    bundledLayers = undefined;
-    throw error;
-  });
-  return bundledLayers;
+async function readChromeAsset(file) {
+  const response = await fetch(chrome.runtime.getURL(file));
+  if (!response.ok) throw new Error("The bundled page runtime could not load.");
+  return response.text();
 }
 
-async function loadBundledAdapters() {
-  bundledAdapterLayer ||= readBundledLayer(Object.values(PAGE_RUNTIME_ADAPTER_SCRIPT_FILES)).catch(error => {
-    bundledAdapterLayer = undefined;
-    throw error;
-  });
-  return bundledAdapterLayer;
+function getLayerLoader(readAsset) {
+  // Share bytes only among runs backed by the same asset reader.
+  if (layerLoaders.has(readAsset)) return layerLoaders.get(readAsset);
+  const readLayer = async files => (await Promise.all(files.map(file => readAsset(file)))).join(FILE_SEPARATOR);
+  let layers;
+  let adapters;
+  const loader = {
+    loadLayers() {
+      layers ??= Promise.all([
+        readLayer(PAGE_RUNTIME_PRELUDE_SCRIPT_FILES),
+        readLayer(PAGE_RUNTIME_TAIL_SCRIPT_FILES),
+      ]).catch(error => {
+        layers = undefined;
+        throw error;
+      });
+      return layers;
+    },
+    loadBundledAdapters() {
+      adapters ??= readLayer(Object.values(PAGE_RUNTIME_ADAPTER_SCRIPT_FILES)).catch(error => {
+        adapters = undefined;
+        throw error;
+      });
+      return adapters;
+    },
+  };
+  layerLoaders.set(readAsset, loader);
+  return loader;
+}
+
+export async function preloadCodexRuntime() {
+  await getLayerLoader(readChromeAsset).loadLayers();
 }
 
 function inScope(url, scope) {
@@ -146,6 +161,74 @@ async function validateCandidate(candidate, url, acceptance) {
   const { checks } = reviewedAcceptance(candidate, acceptance);
   const policy = checkCandidateSource({ source: candidate.source, fieldKeys: checks.map(check => check.fieldKey) });
   if (!policy.allowed) throw new CandidateLoadError("validation", policy.code, policy.reason);
+}
+
+export async function resolveAndMountAdapters({
+  registryUrl, registryId, credential, hostKind, binding, runtimeIdentity: boundIdentity, signal, mount,
+}) {
+  const endpoint = URL.canParse(registryUrl) ? new URL(registryUrl) : null;
+  const page = URL.canParse(binding?.url) ? new URL(binding.url) : null;
+  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(endpoint?.hostname);
+  if (!endpoint || !(endpoint.protocol === "https:" || endpoint.protocol === "http:" && loopback) ||
+      endpoint.pathname !== "/adapter-registry/resolve" || endpoint.username || endpoint.password ||
+      endpoint.search || endpoint.hash || typeof credential !== "string" || !credential || /\s/u.test(credential)) {
+    throw new Error("The WebGPT adapter registry connection is invalid.");
+  }
+  if (!["chrome", "browserbase"].includes(hostKind) || !page || !["http:", "https:"].includes(page.protocol) ||
+      page.username || page.password || (binding.origin !== undefined && page.origin !== binding.origin) ||
+      !Number.isSafeInteger(binding.tabId) || binding.tabId < 0 ||
+      typeof binding.documentId !== "string" || !binding.documentId ||
+      !Object.entries(runtimeIdentity).every(([field, value]) => boundIdentity?.[field] === value) ||
+      typeof mount !== "function") {
+    throw new Error("The WebGPT adapter registry requires a bound browser document and runtime.");
+  }
+
+  const requestSignal = AbortSignal.any([AbortSignal.timeout(10_000), ...(signal ? [signal] : [])]);
+  const { tabId, documentId, url } = binding;
+  let response;
+  let body;
+  try {
+    response = await fetch(endpoint, {
+      method: "POST", redirect: "error", cache: "no-store", credentials: "omit", signal: requestSignal,
+      headers: { "content-type": "application/json", authorization: `Bearer ${credential}`,
+        ...(registryId && { "x-webgpt-registry-id": registryId }) },
+      body: JSON.stringify({ host: hostKind, browserContext: { tabId, documentId, url, runtimeIdentity } }),
+    });
+    if (response.ok) body = await response.json();
+  } catch {
+    signal?.throwIfAborted();
+    // Fetch errors can include connection details.
+  }
+  if (hostKind === "browserbase" && response?.status === 409) {
+    throw new Error("Set the same absolute WEBGPT_ARTIFACTS_DIR for the Browserbase CLI and local planner backend.");
+  }
+  if (body?.ok !== true || !Array.isArray(body.adapters)) {
+    throw new Error("The WebGPT adapter registry did not return approved adapters.");
+  }
+
+  const ids = new Set();
+  const tools = new Set();
+  for (const candidate of body.adapters) {
+    signal?.throwIfAborted();
+    await validateCandidate(candidate, page.href);
+    if (ids.has(candidate.adapterId) || tools.has(candidate.requiredToolName) ||
+        (hostKind === "browserbase" && (candidate.allowedEffects.length !== 1 || candidate.allowedEffects[0] !== "read" ||
+          candidate.navigationTransitions?.length || candidate.candidateNavigationTransitions?.length))) {
+      throw new Error("The WebGPT adapter registry returned an incompatible adapter scope.");
+    }
+    ids.add(candidate.adapterId);
+    tools.add(candidate.requiredToolName);
+  }
+
+  for (const candidate of body.adapters) {
+    signal?.throwIfAborted();
+    const receipt = await mount(candidate);
+    if (receipt?.mounted !== true || receipt.adapterSha256 !== candidate.sha256) {
+      throw new Error("The WebGPT browser did not confirm the approved adapter mount.");
+    }
+  }
+  signal?.throwIfAborted();
+  return body.adapters;
 }
 
 function scopedObservation(state, tools, adapterIds) {
@@ -249,7 +332,11 @@ function dispatchNavigation(state, action, navigation) {
   return result();
 }
 
-export function createCodexPageRuntime({ goal, primary, requireDocument, openVerification, performNavigation, isStopped }) {
+export function createCodexPageRuntime({
+  goal, primary, requireDocument, openVerification, performNavigation, isStopped,
+  sendCommand = sendChromeCommand, readAsset = readChromeAsset,
+}) {
+  const { loadLayers, loadBundledAdapters } = getLayerLoader(readAsset);
   let current = primary;
   let currentGoal = goal;
   let teaching = false;
@@ -281,13 +368,11 @@ export function createCodexPageRuntime({ goal, primary, requireDocument, openVer
 
   async function makeWorld(target) {
     await checkDocument(target);
-    const { executionContextId } = await chrome.debugger.sendCommand(
-      { tabId: target.tabId }, "Page.createIsolatedWorld", {
-        frameId: target.frameId,
-        worldName: `webgpt-codex-host-${crypto.randomUUID()}`,
-        grantUniveralAccess: false,
-      },
-    );
+    const { executionContextId } = await sendCommand(target, "Page.createIsolatedWorld", {
+      frameId: target.frameId,
+      worldName: `webgpt-codex-host-${crypto.randomUUID()}`,
+      grantUniveralAccess: false,
+    });
     if (!Number.isInteger(executionContextId)) throw new Error("Chrome did not create the page-runtime world.");
     await checkDocument(target);
     return executionContextId;
@@ -295,7 +380,7 @@ export function createCodexPageRuntime({ goal, primary, requireDocument, openVer
 
   async function evaluate(target, contextId, expression, navigating = false) {
     await checkDocument(target);
-    const result = await chrome.debugger.sendCommand({ tabId: target.tabId }, "Runtime.evaluate", {
+    const result = await sendCommand(target, "Runtime.evaluate", {
       contextId, expression, returnByValue: true, awaitPromise: true, timeout: 5_000,
     });
     if (!navigating) await checkDocument(target);
@@ -319,8 +404,7 @@ export function createCodexPageRuntime({ goal, primary, requireDocument, openVer
     } catch (error) {
       clearTimeout(timer);
       if (timedOut) {
-        await checkDocument(target).then(() =>
-          chrome.debugger.sendCommand({ tabId: target.tabId }, "Runtime.terminateExecution")).catch(() => {});
+        await checkDocument(target).then(() => sendCommand(target, "Runtime.terminateExecution")).catch(() => {});
       }
       await evaluate(target, contextId, "globalThis.__webgptCloseScopedTool?.()").catch(() => {});
       throw error;
@@ -339,7 +423,7 @@ export function createCodexPageRuntime({ goal, primary, requireDocument, openVer
     const target = current;
     const before = await checkDocument(target);
     const sameDocument = frame => before.documentId === frame.documentId && before.url === frame.url;
-    const capture = quality => chrome.debugger.sendCommand({ tabId: target.tabId }, "Page.captureScreenshot", {
+    const capture = quality => sendCommand(target, "Page.captureScreenshot", {
       format: "jpeg", quality, fromSurface: true, captureBeyondViewport: false,
     });
     let { data } = await capture(55);
@@ -659,18 +743,21 @@ export function createCodexPageRuntime({ goal, primary, requireDocument, openVer
         return { unloaded: true };
       }
       if (method === "load_adapter") {
-        const { candidate, acceptance } = params;
+        const { candidate, acceptance, mountOnly } = params;
         if (params.verification === true) {
-          if (!fresh || preview?.candidate.sha256 !== candidate?.sha256 || preview.candidate.draftId !== candidate?.draftId ||
+          if (mountOnly === true || !fresh || preview?.candidate.sha256 !== candidate?.sha256 || preview.candidate.draftId !== candidate?.draftId ||
               !sameJson(preview.acceptance, acceptance)) {
             throw new Error("Only the passing reviewed candidate can load in the fresh verification tab.");
           }
         } else if (fresh) {
           throw new Error("The fresh tab can only load the adapter under verification.");
         }
-        const definition = { candidate, acceptance };
+        if (mountOnly === true) local(current).observation = null;
+        const existing = params.verification === true ? undefined : loadedDefinitions(current).get(candidate?.adapterId);
+        const definition = existing && sameJson(existing, { candidate, acceptance }) ? existing : { candidate, acceptance };
         await ensureMounted(current, definition);
         loadedDefinitions(current).set(candidate.adapterId, definition);
+        if (mountOnly === true) return { mounted: true, adapterSha256: candidate.sha256 };
         if (fresh) fresh.definition = definition;
         return observe();
       }

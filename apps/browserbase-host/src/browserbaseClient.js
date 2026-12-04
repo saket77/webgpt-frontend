@@ -38,7 +38,7 @@ export async function createBrowserbaseSession({
   };
 }
 
-export async function connectPlaywrightBrowser(connectUrl) {
+export async function connectPlaywrightBrowser(connectUrl, options) {
   const { chromium } = await import("playwright-core");
-  return chromium.connectOverCDP(connectUrl);
+  return chromium.connectOverCDP(connectUrl, options);
 }

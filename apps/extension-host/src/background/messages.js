@@ -25,6 +25,7 @@ import {
 import {
   codexBrowserSocketUrl,
   isCodexBrowserRun,
+  isHostedCodexBackend,
   resetCodexBrowserRun,
   restoreCodexBrowserSession,
   sendCodexChat,
@@ -84,7 +85,7 @@ async function getCodexBackendForStart(message) {
   const baseUrl = await resolveBackendBaseUrl();
   const surface = message.surface || (await detectSurfaceForTab(message.tabId))?.surface;
   if (codexBrowserSocketUrl(baseUrl) && surface === "browser_dom") return baseUrl;
-  if (requireCodex) throw new Error("Codex requires a local WebGPT backend and a browser tab.");
+  if (requireCodex) throw new Error("Codex requires a supported WebGPT backend and a browser tab.");
   return null;
 }
 
@@ -213,9 +214,11 @@ export function registerMessageHandlers() {
 
       if (message?.type === "WEBGPT_GET_BACKEND_CONFIG") {
         const config = await getBackendConfiguration();
+        const codexBrowserAvailable = Boolean(codexBrowserSocketUrl(config.baseUrl));
         sendResponse({
           ok: true,
-          config: { ...config, codexBrowserLocal: Boolean(codexBrowserSocketUrl(config.baseUrl)) },
+          config: { ...config, codexBrowserAvailable,
+            codexBrowserLocal: codexBrowserAvailable && !isHostedCodexBackend(config.baseUrl) },
         });
         return;
       }

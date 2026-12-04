@@ -10,6 +10,7 @@ type BackendConfiguration = {
   defaultBaseUrl: string;
   mintTokenConfigured: boolean;
   mintTokenProvisioned?: boolean;
+  codexBrowserAvailable?: boolean;
   codexBrowserLocal?: boolean;
 };
 

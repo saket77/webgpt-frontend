@@ -181,6 +181,28 @@ npm run package:extension -- --output ../webgpt-extension-frontend-store.zip
 
 Run `npm run smoke:extension` after building to verify the generated extension has the expected manifest, service worker, sidepanel assets, and content scripts.
 
+#### Private ZIP for hosted Chrome
+
+To share a registry between two Chrome installs, package both from the same ZIP:
+
+```bash
+npm run package:extension -- --shared-registry /path/to/private/registry-namespace \
+  --output /path/to/webgpt-hosted-chrome.zip
+```
+
+Packaging creates the namespace file on the first run. Keep it private and reuse
+it for future ZIP builds to retain access to the same registry. Each recipient
+extracts the ZIP and selects the folder containing `manifest.json` with
+**Load unpacked** in `chrome://extensions`. No WebGPT account or API key entry
+is needed. Chrome's standard Developer mode and site-access controls apply.
+
+The extension checks for published adapter metadata on install and browser
+startup. When a browser chat starts, it resolves compatible adapters for the
+current page and validates them before loading them. A new adapter becomes
+available to copies of the ZIP after Chrome verifies its exact source in a
+fresh tab and the backend publishes it. This flow requires the hosted Chrome
+configuration on the planner service.
+
 ### Local Chrome Bench
 
 For the loopback bench on port 3000, an optional, Git-ignored
@@ -217,7 +239,7 @@ WebGPT also has a local Browserbase host in `apps/browserbase-host/`.
 
 This is not a second planner and it does not use Browserbase Agents, Stagehand, or Director. Browserbase provides the cloud browser. WebGPT still owns the page-runtime scripts, state extraction, action runner, connector tools, controller loop, replay flow, and planner backend contract.
 
-The Browserbase host:
+The default `classic` mode:
 
 1. creates a Browserbase session with `BROWSERBASE_API_KEY` and `BROWSERBASE_PROJECT_ID`
 2. connects to the cloud browser with Playwright CDP
@@ -269,6 +291,54 @@ The CLI prints the Browserbase session ID, Live View URL when Browserbase return
 Browserbase host v1 supports public browser DOM runs, page-runtime site adapters, connector tools, replay batches where possible, ask-human pauses, and planner done/success results. It does not yet include scheduled routines, Browserbase Context auth persistence, email summaries, Google Sheets runtime commands, or Microsoft Excel runtime commands.
 
 Because it runs from a CLI, the Browserbase host also acts as a browser-agent bench harness. Codex can run a real website task, inspect `.webgpt-cloud-runs/*.jsonl` plus backend artifacts, and help improve page-runtime or planner behavior without manually reloading the Chrome extension.
+
+### Local Codex on an existing Browserbase page
+
+`--planner codex` runs WebGPT's local Codex conversation in the terminal and
+uses your existing Browserbase page for inspection and adapter execution.
+Build the Chrome extension with `npm run build` to supply the verified page
+runtime. Start the planner backend with `PLANNER_CONTEXT_API_TOKEN` and make
+the same token, `BROWSERBASE_CONNECT_URL`, and `OPENAI_API_KEY` available to the
+CLI through the environment or an ignored `.env.local`. Use Codex CLI `0.133.0`
+and, for minting, Node `>=24.21.0 <25`. Set `WEBGPT_CODEX_PLANNER_ROOT` if the
+planner-server checkout is outside the default sibling `webgpt-backend`
+checkout. Treat the Browserbase WebSocket URL as a credential.
+
+Open the page in Browserbase before running the command. Use its exact HTTPS
+URL and keep one matching tab open.
+
+```bash
+npm run cloud:run -- --planner codex \
+  --url 'https://practicesoftwaretesting.com/' \
+  --goal 'Read the five visible product cards at the top of the page.' \
+  --backend http://localhost:3000
+```
+
+Type follow-ups or answers to Codex questions in the terminal. This host
+supports read-only tools in the bound document. After the turn completes,
+prepare another page at the same URL and type `:new` to bind that document in a
+fresh chat. Type `:quit` or press Ctrl+C to close the chat and disconnect.
+The CLI prints each chat's timeline path under
+`.webgpt-cloud-runs/browserbase-codex/` by default, or under
+`browserbase-codex` in `--logs-dir`. With a loopback planner, the backend's
+registry stores adapter source, approval receipts, and reusable verification
+checks. The CLI mounts matching approved adapters before the turn, then Codex
+reads the live page on its first observation.
+
+Start the backend from its planner-server directory. If you set
+`WEBGPT_ARTIFACTS_DIR`, use the same absolute path for the backend and CLI.
+To reuse a registry from an earlier CLI run, point both processes at that
+run's `browserbase-codex` directory. With a hosted projection backend the
+CLI keeps its existing local registry in the logs directory.
+
+For the Toolshop comparison, prepare **Pliers** sorted **Price (Low - High)**
+before asking each host to mint `toolshop_read_top_five`. Check the first five
+names and prices against the page and accept the passing same-tab candidate.
+Prepare a fresh document with **Hand Tools** and the same sort before the next
+chat. Ask Codex to invoke the saved tool once and compare the returned rows
+with the live page. Start with empty Chrome and Browserbase registry profiles.
+Keep each reviewed source, SHA-256, and mint and reuse
+timelines. A `--dry-run` checks the CLI arguments without connecting.
 
 ## WebGPT Cloud Service
 

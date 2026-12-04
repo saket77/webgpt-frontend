@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -10,6 +11,7 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."
 const extensionRoot = path.join(repoRoot, "apps", "extension-host");
 const distDir = path.join(extensionRoot, "dist-extension");
 const localBenchModule = "background/settings/localBenchConfig.js";
+const hostedRegistryModule = "background/settings/hostedRegistryConfig.js";
 
 function readManifest() {
   return JSON.parse(fs.readFileSync(path.join(extensionRoot, "src", "manifest.json"), "utf8"));
@@ -35,6 +37,7 @@ function parseArgs(argv) {
     output: path.resolve(repoRoot, "..", `webgpt-extension-frontend-v${manifest.version}.zip`),
     skipBuild: false,
     localBench: false,
+    registryNamespaceFile: null,
   };
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -43,6 +46,11 @@ function parseArgs(argv) {
       options.skipBuild = true;
     } else if (arg === "--local-bench") {
       options.localBench = true;
+    } else if (arg === "--shared-registry") {
+      const next = argv[index + 1];
+      if (!next || next.startsWith("-")) throw new Error(`${arg} requires a namespace file path.`);
+      options.registryNamespaceFile = path.resolve(process.cwd(), next);
+      index += 1;
     } else if (arg === "--output" || arg === "-o") {
       const next = argv[index + 1];
       if (!next) throw new Error(`${arg} requires a file path.`);
@@ -57,7 +65,26 @@ function parseArgs(argv) {
     }
   }
 
+  if (options.localBench && options.registryNamespaceFile) {
+    throw new Error("Choose either --local-bench or --shared-registry.");
+  }
+  if (options.registryNamespaceFile === options.output) {
+    throw new Error("The ZIP and namespace file must use different paths.");
+  }
   return options;
+}
+
+function sharedRegistryNamespace(file) {
+  try {
+    fs.writeFileSync(file, `${randomBytes(32).toString("hex")}\n`, { flag: "wx", mode: 0o600 });
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+  }
+  const namespace = fs.readFileSync(file, "utf8").trim();
+  if (!/^[a-f0-9]{64}$/.test(namespace)) {
+    throw new Error("The shared registry namespace file must contain 64 lowercase hexadecimal characters.");
+  }
+  return namespace;
 }
 
 function copyFiltered(source, target) {
@@ -78,6 +105,7 @@ function verifyZip(outputPath) {
     "background/controller-core/index.js",
     "background/planner-http-adapter/index.js",
     "background/page-runtime/manifest.js",
+    hostedRegistryModule,
     "sidepanel.html",
     "sidepanel-app/dist/assets/index.js",
     "sidepanel-app/dist/assets/index.css",
@@ -130,13 +158,21 @@ async function main() {
       fs.copyFileSync(defaultConfig, stagedConfig);
     }
 
+    const stagedRegistry = path.join(stageDir, hostedRegistryModule);
+    fs.copyFileSync(path.join(extensionRoot, "src", hostedRegistryModule), stagedRegistry);
+    if (options.registryNamespaceFile) {
+      const namespace = sharedRegistryNamespace(options.registryNamespaceFile);
+      fs.writeFileSync(stagedRegistry,
+        `export const hostedRegistryNamespace = ${JSON.stringify(namespace)};\n`);
+    }
+
     fs.mkdirSync(path.dirname(options.output), { recursive: true });
     if (fs.existsSync(options.output)) {
       fs.unlinkSync(options.output);
     }
 
     run("zip", ["-r", "-q", options.output, "."], { cwd: stageDir });
-    if (options.localBench) fs.chmodSync(options.output, 0o600);
+    if (options.localBench || options.registryNamespaceFile) fs.chmodSync(options.output, 0o600);
     const entryCount = verifyZip(options.output);
     const size = fs.statSync(options.output).size;
     console.log(`Packaged ${entryCount} files into ${options.output}`);

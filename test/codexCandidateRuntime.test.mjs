@@ -8,7 +8,7 @@ import { JSDOM } from "jsdom";
 import { parse } from "acorn";
 import { assertScopedAdapterSource } from "../apps/extension-host/src/background/runtime/codexArtifactPolicy.js";
 import {
-  createCodexPageRuntime, runtimeIdentity,
+  createCodexPageRuntime, resolveAndMountAdapters, runtimeIdentity,
 } from "../apps/extension-host/src/background/runtime/codexPageRuntime.js";
 import {
   checkBlockers, checkEvidence, plannedWrites, readChecks, readData, runScopedTool,
@@ -20,6 +20,55 @@ function mockPageRuntimeFileFetch(t) {
     ok: true, text: () => readFile(new URL(file, runtimeRoot), "utf8"),
   }));
 }
+
+test("the startup registry validates every exact candidate before mounting", async t => {
+  const registryUrl = "http://127.0.0.1:3000/adapter-registry/resolve";
+  const document = { tabId: 1, documentId: "doc_1", url: "https://workspace.example.test/catalog" };
+  const binding = { ...document, frameId: "frame_1", origin: "https://workspace.example.test" };
+  const adapterId = "workspace.catalog";
+  const requiredCapability = "workspace.catalog.read";
+  const requiredToolName = "read_catalog";
+  const source = `(() => {
+    window.WebGPTContentAdapters.register({ id: "${adapterId}", match() {}, enhanceState() {}, provideTools() {},
+      provides: { "${requiredCapability}": "${requiredToolName}" } });
+    window.WebGPTConnectorTools.register("${requiredToolName}", () => ({ ok: true }));
+  })();`;
+  const candidate = {
+    ...runtimeIdentity, source, sha256: createHash("sha256").update(source).digest("hex"),
+    adapterId, requiredCapability, requiredToolName, allowedTools: [requiredToolName], allowedEffects: ["read"],
+    origin: new URL(binding.url).origin, pathPrefix: "/catalog",
+    draftId: "draft_3468b058-64d6-4c58-9cba-1828e236c74f",
+    executionPolicy: { checks: [{ kind: "visible", fieldKey: "catalog", selector: "main" }] },
+  };
+  const mounted = [];
+  let adapters;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal(url.href, registryUrl);
+    assert.equal(init.method, "POST");
+    assert.equal(init.redirect, "error");
+    assert.equal(init.cache, "no-store");
+    assert.equal(init.headers.authorization, "Bearer scoped-test-token");
+    assert.deepEqual(JSON.parse(init.body), { host: "browserbase", browserContext: { ...document, runtimeIdentity } });
+    return { ok: true, json: async () => ({ ok: true, adapters }) };
+  });
+  const resolve = mount => resolveAndMountAdapters({
+    registryUrl, credential: "scoped-test-token", hostKind: "browserbase", binding, runtimeIdentity,
+    mount: mount || (async approved => {
+      mounted.push(approved);
+      return { mounted: true, adapterSha256: approved.sha256 };
+    }),
+  });
+  adapters = [candidate, { ...candidate, source: source + "\n" }];
+  await assert.rejects(resolve, { code: "ADAPTER_SHA_MISMATCH" });
+  adapters = [{ ...candidate, navigationTransitions: [{}] }];
+  await assert.rejects(resolve, /incompatible adapter scope/u);
+  assert.deepEqual(mounted, []);
+
+  adapters = [candidate];
+  await assert.rejects(() => resolve(() => ({ mounted: true, adapterSha256: "a".repeat(64) })), /confirm the approved adapter mount/u);
+  assert.deepEqual(await resolve(), [candidate]);
+  assert.deepEqual(mounted, [candidate]);
+});
 
 test("reviewed code can pass scoped input to host primitives without accessing arbitrary browser APIs", () => {
   const wrap = code => `(function() { ${code} })();`;
@@ -247,7 +296,7 @@ test("candidate preview distinguishes a pre-injection rejection, a Chrome eval f
   assert.equal(candidateMounts, 2);
 });
 
-test("reviewed candidate publishes a dotted capability and reuses its snake-case tool through actual runtime layers", async t => {
+test("injected browser transport verifies and reuses a reviewed adapter through actual runtime layers", async t => {
   const origin = "https://workspace.example.test";
   const url = origin + "/editor";
   const adapterId = "workspace.drafts";
@@ -292,6 +341,7 @@ test("reviewed candidate publishes a dotted capability and reuses its snake-case
   const candidate = { ...scope, ...runtimeIdentity, source, sha256: createHash("sha256").update(source).digest("hex"),
     draftId: "draft_3468b058-64d6-4c58-9cba-1828e236c74f" };
   const documents = new Map();
+  const documentIds = new Map();
   const worlds = new Map();
   const postObservationFailures = new Map();
   const postWitnessFailures = new Set();
@@ -313,53 +363,63 @@ test("reviewed candidate publishes a dotted capability and reuses its snake-case
     });
     documents.set(tabId, window);
     t.after(() => window.close());
-    return { tabId, frameId: `frame-${tabId}`, documentId: `document-${tabId}` };
+    const documentId = `document-${tabId}`;
+    documentIds.set(tabId, documentId);
+    return { tabId, frameId: `frame-${tabId}`, documentId };
   };
-  mockPageRuntimeFileFetch(t);
-  const originalChrome = globalThis.chrome;
-  globalThis.chrome = {
-    runtime: { getURL: file => file },
-    debugger: {
-      async sendCommand({ tabId }, method, { contextId, expression }) {
-        if (method === "Page.captureScreenshot") return { data: "Y2hyb21lLWltYWdl" };
-        if (method === "Page.createIsolatedWorld") {
-          const window = documents.get(tabId);
-          const globals = ["document", "location", "Element", "HTMLElement", "HTMLInputElement", "HTMLTextAreaElement",
-            "HTMLSelectElement", "HTMLAnchorElement", "Node", "Event", "InputEvent", "getComputedStyle", "innerWidth",
-            "innerHeight", "scrollX", "scrollY", "URL", "addEventListener", "removeEventListener"];
-          const realm = createContext(Object.fromEntries(globals.map(name => [name,
-            ["getComputedStyle", "addEventListener", "removeEventListener"].includes(name) ? window[name].bind(window) : window[name],
-          ])));
-          Object.assign(realm, { crypto: webcrypto, TextEncoder });
-          runInContext("globalThis.window = globalThis;", realm);
-          const executionContextId = worlds.size + 1;
-          worlds.set(executionContextId, realm);
-          return { executionContextId };
-        }
-        assert.equal(method, "Runtime.evaluate");
-        const write = expression.includes("function runScopedTool");
-        if (write && lostWriteReceipts.delete(tabId)) throw new Error("Synthetic lost write receipt.");
-        if (settledActions.has(tabId) && expression.includes("function readChecks") && postWitnessFailures.delete(tabId)) {
-          throw new Error("Synthetic failure reading the exact verification targets after the write.");
-        }
-        const remainingFailures = postObservationFailures.get(tabId);
-        if (remainingFailures && expression.includes("state.connectorTools =") &&
-            documents.get(tabId).document.querySelector("#heading").value) {
-          postObservationFailures.set(tabId, remainingFailures - 1);
-          throw new Error("Synthetic failure refreshing page state after a write.");
-        }
-        const value = await runInContext(expression, worlds.get(contextId));
-        if (write) settledActions.add(tabId);
-        return { result: { value: value === undefined ? undefined : JSON.parse(JSON.stringify(value)) } };
-      },
-    },
-  };
-  t.after(() => { globalThis.chrome = originalChrome; });
 
-  const createRuntime = primary => createCodexPageRuntime({
+  const assetReads = new Map();
+  const assetReader = reads => file => {
+    reads.set(file, (reads.get(file) ?? 0) + 1);
+    return readFile(new URL(file, runtimeRoot), "utf8");
+  };
+  const readRuntimeAsset = assetReader(assetReads);
+  async function sendCommand(target, method, { contextId, expression, frameId } = {}) {
+    const { tabId } = target;
+    assert.equal(target.documentId, documentIds.get(tabId));
+    if (method === "Page.captureScreenshot") return { data: "Y2hyb21lLWltYWdl" };
+    if (method === "Page.createIsolatedWorld") {
+      assert.equal(frameId, target.frameId);
+      const window = documents.get(tabId);
+      const globals = ["document", "location", "Element", "HTMLElement", "HTMLInputElement", "HTMLTextAreaElement",
+        "HTMLSelectElement", "HTMLAnchorElement", "Node", "Event", "InputEvent", "getComputedStyle", "innerWidth",
+        "innerHeight", "scrollX", "scrollY", "URL", "addEventListener", "removeEventListener"];
+      const realm = createContext(Object.fromEntries(globals.map(name => [name,
+        ["getComputedStyle", "addEventListener", "removeEventListener"].includes(name) ? window[name].bind(window) : window[name],
+      ])));
+      Object.assign(realm, { crypto: webcrypto, TextEncoder });
+      runInContext("globalThis.window = globalThis;", realm);
+      const executionContextId = worlds.size + 1;
+      worlds.set(executionContextId, { realm, target });
+      return { executionContextId };
+    }
+    assert.equal(method, "Runtime.evaluate");
+    const world = worlds.get(contextId);
+    assert.equal(world.target, target);
+    const write = expression.includes("function runScopedTool");
+    if (write && lostWriteReceipts.delete(tabId)) throw new Error("Synthetic lost write receipt.");
+    if (settledActions.has(tabId) && expression.includes("function readChecks") && postWitnessFailures.delete(tabId)) {
+      throw new Error("Synthetic failure reading the exact verification targets after the write.");
+    }
+    const remainingFailures = postObservationFailures.get(tabId);
+    if (remainingFailures && expression.includes("state.connectorTools =") &&
+        documents.get(tabId).document.querySelector("#heading").value) {
+      postObservationFailures.set(tabId, remainingFailures - 1);
+      throw new Error("Synthetic failure refreshing page state after a write.");
+    }
+    const value = await runInContext(expression, world.realm);
+    if (write) settledActions.add(tabId);
+    return { result: { value: value === undefined ? undefined : JSON.parse(JSON.stringify(value)) } };
+  }
+
+  const createRuntime = (primary, readAsset = readRuntimeAsset) => createCodexPageRuntime({
     goal: "Draft a heading", primary, isStopped: () => false,
-    requireDocument: target => ({ url, documentId: target.documentId }),
+    requireDocument: target => {
+      if (documentIds.get(target.tabId) !== target.documentId) throw new Error("The selected tab navigated to a new document.");
+      return { url, documentId: target.documentId };
+    },
     openVerification: () => addDocument(2),
+    sendCommand, readAsset,
   });
   const value = tabId => documents.get(tabId).document.querySelector("#heading").value;
   const runtime = createRuntime(addDocument(1));
@@ -417,12 +477,29 @@ test("reviewed candidate publishes a dotted capability and reuses its snake-case
   runtime.invalidate();
   await assert.rejects(() => runtime.handle("verify_workflow", { candidate, acceptance }), /no exact reviewed adapter action/u);
 
-  const reused = createRuntime(addDocument(3));
-  const active = await reused.handle("load_adapter", { candidate: { ...candidate, executionPolicy: { checks: acceptance.checks } } });
+  const reuseAssetReads = new Map();
+  const reused = createRuntime(addDocument(3), assetReader(reuseAssetReads));
+  const approved = { ...candidate, executionPolicy: { checks: acceptance.checks } };
+  const worldCount = worlds.size;
+  const preparedMount = await reused.handle("load_adapter", { candidate: approved, mountOnly: true });
+  assert.deepEqual(preparedMount, { mounted: true, adapterSha256: candidate.sha256 });
+  assert.equal(worlds.size, worldCount + 1);
+  await reused.handle("load_adapter", { candidate: approved, mountOnly: true });
+  assert.equal(worlds.size, worldCount + 1);
+  await assert.rejects(() => reused.handle("run_actions", { actions: [action] }), /fresh observation/u);
+  const active = await reused.handle("observe");
+  assert.equal(worlds.size, worldCount + 2);
   const replay = await reused.handle("run_actions", { observationId: active.binding.observationId,
     actions: [{ type: requiredToolName, fieldValues: { heading: "A different draft" } }] });
   assert.equal(replay.execution.ok, true, JSON.stringify(replay.execution));
+  assert.equal(replay.execution.adapterSha256, candidate.sha256);
   assert.equal(value(3), "A different draft");
+  assert.deepEqual(reuseAssetReads, assetReads);
+
+  documentIds.set(3, "replacement-document");
+  await assert.rejects(() => reused.handle("run_actions", { observationId: replay.binding.observationId, actions: [action] }),
+    /tab navigated to a new document/u);
+  assert.equal(writeCounts.get(3), 1);
 
   const unavailable = createRuntime(addDocument(4));
   const prior = await unavailable.handle("observe", { teaching: true });
@@ -502,6 +579,7 @@ test("reviewed candidate publishes a dotted capability and reuses its snake-case
   assert.equal(namedReceipt.execution.ok, true);
   assert.equal(namedReceipt.execution.adapterSha256, candidate.sha256);
   assert.equal(writeCounts.get(8), 1);
+  assert.ok(assetReads.size > 0 && [...assetReads.values()].every(count => count === 1));
 });
 
 test("verified read-only reuse returns only independently scoped values", () => {

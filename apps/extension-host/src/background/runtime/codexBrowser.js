@@ -1,6 +1,9 @@
+import { DEFAULT_API_BASE_URL } from "../config.js";
 import { addEvent } from "../events.js";
 import { getEmptySession, getSession, replaceSession, saveSession } from "../state/sessionStore.js";
-import { createCodexPageRuntime, runtimeIdentity } from "./codexPageRuntime.js";
+import { hostedRegistryNamespace } from "../settings/hostedRegistryConfig.js";
+import { resolveBackendBaseUrl } from "../settings/backendConfig.js";
+import { createCodexPageRuntime, preloadCodexRuntime, resolveAndMountAdapters, runtimeIdentity } from "./codexPageRuntime.js";
 
 const runsByTab = new Map();
 const verificationRunsByTab = new Map();
@@ -10,7 +13,9 @@ const activityLimit = 100;
 const activitySources = new Set(["codex", "chrome", "projection", "pomerado", "verification"]);
 const activityPhases = new Set(["started", "completed", "failed", "notice"]);
 const profileKey = "webgpt_codex_profile";
-let profilePromise;
+const hostedProfileKey = "webgpt_hosted_codex_profile";
+const registryNamespacePattern = /^[a-f0-9]{64}$/u;
+const profilePromises = new Map();
 const utilityWorldPrefix = "__playwright_utility_world_";
 const allowedMethods = new Set([
   "Accessibility.getFullAXTree",
@@ -59,7 +64,9 @@ const allowedEvents = new Set([
 ]);
 
 export function codexBrowserSocketUrl(baseUrl) {
-  const url = new URL(baseUrl);
+  const url = URL.parse(baseUrl);
+  if (!url) return null;
+  if (isHostedCodexBackend(url)) return `wss://${url.host}/codex-browser`;
   const port = Number(url.port || 80);
   if (
     url.protocol !== "http:" ||
@@ -71,6 +78,10 @@ export function codexBrowserSocketUrl(baseUrl) {
   }
 
   return `ws://127.0.0.1:${port + 1}/codex-browser`;
+}
+
+export function isHostedCodexBackend(baseUrl) {
+  return URL.parse(baseUrl)?.href === `${DEFAULT_API_BASE_URL}/`;
 }
 
 function publish(run, kind, message, detail = {}, options) {
@@ -109,6 +120,8 @@ function finish(run, status, message, { timeline, reason, detachedTabId } = {}) 
   if (run.finished) return run.finishing;
   run.finished = true;
   clearTimeout(run.connectionTimer);
+  run.preparingAdapters?.abort();
+  run.preparingAdapters = undefined;
 
   const uncertain = run.pendingEffects > 0 ||
     (status !== "completed" && (run.uncertain || run.dispatchedInput || run.writePaused));
@@ -179,7 +192,7 @@ function loseBinding(run, reason, detachedTabId) {
   run.releasingBinding = detachedTabId === run.tabId || !attachPromise ? Promise.resolve() :
     attachPromise.then(() => chrome.debugger.detach({ tabId: run.tabId }).catch(() => {}), () => {});
   if (!send(run, { type: "binding_lost", reason })) {
-    void finish(run, "failed", "The connection to the local Codex browser service closed.");
+    void finish(run, "failed", "The connection to the Codex browser service closed.");
     return;
   }
   void queueUpdate(run, async () => {
@@ -275,7 +288,7 @@ async function performNavigation(run, target, scope, execute) {
           if (documentChanged) {
             // The existing debugger attachment follows top-level documents. Reset the
             // CDP domains so a new Playwright connection receives the new contexts.
-            if (target === run) {
+            if (target === run && !run.hosted) {
               const debuggee = { tabId: run.tabId };
               await Promise.all(["Runtime", "Page", "Network", "Log"].map(domain =>
                 chrome.debugger.sendCommand(debuggee, `${domain}.disable`).catch(() => {})));
@@ -350,7 +363,7 @@ function scopedParams(run, method, params) {
 
 async function executeBrowserCommand(run, { id, method, params }) {
   if (!Number.isSafeInteger(id) || typeof method !== "string" || run.finished) return;
-  if (run.hostBusy || run.bindingLost || run.verification) {
+  if (run.hosted || run.hostBusy || run.bindingLost || run.verification) {
     send(run, { type: "cdp_result", id, error: "This browser operation requires the WebGPT host." });
     return;
   }
@@ -652,15 +665,49 @@ async function attachPage(run, frame, goal) {
   return page.target;
 }
 
-async function connect(run, frame) {
+async function requireStartupDocument(run, url) {
+  if ((await requireDocument(run)).url !== url) throw new Error("The selected page changed before Codex could start.");
+}
+
+async function prepareAdapters(run, url, baseUrl, grant) {
+  const backendUrl = new URL(baseUrl);
+  const registryUrl = URL.parse(grant?.registryUrl, backendUrl);
+  if (!registryUrl || registryUrl.origin !== backendUrl.origin || registryUrl.pathname !== "/adapter-registry/resolve" ||
+      registryUrl.username || registryUrl.password || registryUrl.search || registryUrl.hash) {
+    throw new Error("The backend returned an invalid adapter registry URL.");
+  }
+
+  const signal = AbortSignal.any([run.preparingAdapters.signal, AbortSignal.timeout(connectionTimeoutMs)]);
+  const binding = { tabId: run.tabId, documentId: run.documentId, url };
+  await requireStartupDocument(run, url);
+  const adapters = await resolveAndMountAdapters({
+    registryUrl: registryUrl.href, credential: grant.credential, hostKind: "chrome", binding, runtimeIdentity, signal,
+    async mount(candidate) {
+      await requireStartupDocument(run, url);
+      signal.throwIfAborted();
+      return run.pageRuntime.handle("load_adapter", { candidate, mountOnly: true });
+    },
+  });
+  await requireStartupDocument(run, url);
+  signal.throwIfAborted();
+  return adapters.map(({ draftId, sha256 }) => ({ draftId, sha256 }));
+}
+
+async function connect(run, frame, baseUrl, { registryGrant, socketCredential }) {
+  if (run.finished) return;
+  if (registryGrant !== undefined) run.preparingAdapters = new AbortController();
   const target = await attachPage(run, frame, run.goal);
+  if (run.finished) return;
+  const preparedAdapters = run.preparingAdapters
+    ? await prepareAdapters(run, frame.url, baseUrl, registryGrant) : undefined;
   if (run.finished) return;
   run.socket = new WebSocket(run.socketUrl);
   run.connectionTimer = setTimeout(() => {
-    void finish(run, "failed", "The local Codex browser service did not respond.");
+    void finish(run, "failed", "The Codex browser service did not respond.");
   }, connectionTimeoutMs);
-  run.socket.addEventListener("open", () => {
+  function startConversation() {
     if (run.finished) return;
+    run.preparingAdapters = undefined;
     try {
       send(run, {
         type: "start",
@@ -673,21 +720,30 @@ async function connect(run, frame) {
         profileId: run.profileId,
         runtimeIdentity,
         target,
+        ...(socketCredential && { socketCredential }),
+        ...(preparedAdapters !== undefined && { preparedAdapters }),
       });
     } catch {
-      void finish(run, "failed", "Could not start the local Codex browser run.");
+      void finish(run, "failed", "Could not start the Codex browser run.");
     }
+  }
+  run.socket.addEventListener("open", () => {
+    if (run.finished) return;
+    if (preparedAdapters === undefined) return startConversation();
+    void requireStartupDocument(run, target.url).then(startConversation, error => {
+      void finish(run, "failed", error.message, { reason: "document_changed" });
+    });
   });
   run.socket.addEventListener("message", ({ data }) => {
     Promise.resolve().then(() => handleSocketMessage(run, data)).catch(() => {
-      void finish(run, "failed", "The local Codex browser connection returned an invalid response.");
+      void finish(run, "failed", "The Codex browser connection returned an invalid response.");
     });
   });
   run.socket.addEventListener("close", () => {
-    void finish(run, "failed", "The connection to the local Codex browser service closed.");
+    void finish(run, "failed", "The connection to the Codex browser service closed.");
   });
   run.socket.addEventListener("error", () => {
-    void finish(run, "failed", "Could not connect to the local Codex browser service.");
+    void finish(run, "failed", "Could not connect to the Codex browser service.");
   });
 }
 
@@ -717,44 +773,81 @@ async function rebind(run, { messageId, text }) {
   }
 }
 
-async function profileId() {
-  profilePromise ||= (async () => {
-    const stored = (await chrome.storage.local.get(profileKey))[profileKey];
-    if (typeof stored === "string" && /^[a-f0-9-]{36}$/u.test(stored)) return stored;
-    const id = crypto.randomUUID();
-    await chrome.storage.local.set({ [profileKey]: id });
-    return id;
-  })().catch(error => {
-    profilePromise = undefined;
-    throw error;
-  });
-  return profilePromise;
+async function profileId(hosted) {
+  if (hosted && registryNamespacePattern.test(hostedRegistryNamespace)) return hostedRegistryNamespace;
+  const key = hosted ? hostedProfileKey : profileKey;
+  if (!profilePromises.has(key)) {
+    profilePromises.set(key, (async () => {
+      const stored = (await chrome.storage.local.get(key))[key];
+      const pattern = hosted ? registryNamespacePattern : /^[a-f0-9-]{36}$/u;
+      if (typeof stored === "string" && pattern.test(stored)) return stored;
+      const id = hosted
+        ? Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, "0")).join("")
+        : crypto.randomUUID();
+      await chrome.storage.local.set({ [key]: id });
+      return id;
+    })().catch(error => {
+      profilePromises.delete(key);
+      throw error;
+    }));
+  }
+  return profilePromises.get(key);
 }
 
-async function admitRun(baseUrl, frame, tabId, goal, profileId, signal) {
-  const response = await fetch(`${baseUrl}/runs/start-command`, {
+export async function preloadHostedRegistry() {
+  const baseUrl = await resolveBackendBaseUrl();
+  if (!isHostedCodexBackend(baseUrl)) return;
+  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
+  const frame = Number.isSafeInteger(tab?.id)
+    ? await chrome.webNavigation.getFrame({ tabId: tab.id, frameId: 0 }).catch(() => null) : null;
+  const url = URL.parse(frame?.url);
+  let browserContext;
+  if (frame?.documentId && url && ["http:", "https:"].includes(url.protocol) && !url.username && !url.password) {
+    browserContext = { tabId: tab.id, documentId: frame.documentId, url: url.origin + url.pathname, runtimeIdentity };
+  }
+  const response = await fetch(new URL("/adapter-registry/preload", baseUrl).href, {
+    method: "POST", redirect: "error", cache: "no-store", credentials: "omit",
+    signal: AbortSignal.timeout(connectionTimeoutMs), headers: { "content-type": "application/json" },
+    body: JSON.stringify({ host: "chrome", profileId: await profileId(true),
+      ...(browserContext ? { browserContext } : { runtimeIdentity }) }),
+  });
+  if (!response.ok) return;
+  const result = await response.json();
+  if (result?.ok === true && Array.isArray(result.adapters) && result.adapters.length) {
+    await preloadCodexRuntime();
+  }
+}
+
+async function admitRun(baseUrl, frame, run, signal) {
+  const response = await fetch(new URL("/runs/start-command", baseUrl).href, {
     method: "POST",
+    redirect: "error",
+    credentials: "omit",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      host: "chrome", surface: "browser_dom", goal,
-      browserContext: { tabId, documentId: frame.documentId, url: frame.url, runtimeIdentity, profileId },
+      host: "chrome", surface: "browser_dom", goal: run.goal,
+      browserContext: { tabId: run.tabId, documentId: frame.documentId, url: frame.url,
+        runtimeIdentity, profileId: run.profileId },
     }),
     signal,
   });
   const responseBody = await response.json().catch(() => null);
+  const { registryGrant, socketCredential } = responseBody?.command || {};
   if (!response.ok || !responseBody?.ok || responseBody.plannerClient !== "codex" ||
       typeof responseBody.runId !== "string" || !responseBody.runId ||
-      responseBody.command?.type !== "attach_chrome" || responseBody.command.path !== "/codex-browser") {
-    throw new Error(responseBody?.error || "The local backend did not admit the Chrome Codex run.");
+      responseBody.command?.type !== "attach_chrome" || responseBody.command.path !== "/codex-browser" ||
+      (run.hosted && (typeof socketCredential !== "string" || !registryNamespacePattern.test(socketCredential) ||
+        typeof registryGrant?.credential !== "string" || !registryNamespacePattern.test(registryGrant.credential)))) {
+    throw new Error(responseBody?.error || "The backend did not admit the Chrome Codex run.");
   }
-  return responseBody.runId;
+  return { runId: responseBody.runId, registryGrant, ...(run.hosted && { socketCredential }) };
 }
 
 export async function startCodexBrowserRun(tabId, rawGoal, baseUrl) {
   const goal = typeof rawGoal === "string" ? rawGoal.trim() : "";
   if (!goal) throw new Error("Goal is required.");
   const socketUrl = codexBrowserSocketUrl(baseUrl);
-  if (!socketUrl) throw new Error("Configure the local WebGPT backend before starting a Codex browser run.");
+  if (!socketUrl) throw new Error("Select a supported WebGPT backend before starting a Codex browser run.");
   if (!Number.isInteger(tabId) || tabId < 0) throw new Error("Select a Chrome tab first.");
   if (runsByTab.has(tabId)) throw new Error("Codex is already using this tab.");
 
@@ -776,6 +869,7 @@ export async function startCodexBrowserRun(tabId, rawGoal, baseUrl) {
     windowId: tab.windowId,
     goal,
     socketUrl,
+    hosted: isHostedCodexBackend(baseUrl),
     documentId: frame.documentId,
     origin: new URL(frame.url).origin,
     contextIds: new Set(),
@@ -788,9 +882,11 @@ export async function startCodexBrowserRun(tabId, rawGoal, baseUrl) {
   };
   runsByTab.set(tabId, run);
 
+  let admission;
   try {
-    run.profileId = await profileId();
-    run.runId = await admitRun(baseUrl, frame, tabId, goal, run.profileId, AbortSignal.timeout(connectionTimeoutMs));
+    run.profileId = await profileId(run.hosted);
+    admission = await admitRun(baseUrl, frame, run, AbortSignal.timeout(connectionTimeoutMs));
+    run.runId = admission.runId;
     await requireDocument(run);
     if (run.finished) throw new Error("The browser run already ended.");
   } catch (error) {
@@ -822,7 +918,7 @@ export async function startCodexBrowserRun(tabId, rawGoal, baseUrl) {
     throw error;
   }
 
-  void connect(run, frame).catch(error => {
+  void connect(run, frame, baseUrl, admission).catch(error => {
     void finish(run, "failed", error.message, { reason: "attach_failed" });
   });
   return result;
@@ -922,7 +1018,7 @@ export function registerCodexBrowserHandlers() {
       void finish(run, "failed", "The selected page crashed.", { reason: "target_crashed" });
       return;
     }
-    if (run.navigationLease || run.verification) return;
+    if (run.hosted || run.navigationLease || run.verification) return;
     if (!allowedEvents.has(method) || (params?.frameId && params.frameId !== run.frameId)) return;
 
     if (method === "Runtime.executionContextCreated") {
@@ -938,7 +1034,7 @@ export function registerCodexBrowserHandlers() {
     try {
       send(run, { type: "cdp_event", method, params });
     } catch {
-      void finish(run, "failed", "The connection to the local Codex browser service closed.");
+      void finish(run, "failed", "The connection to the Codex browser service closed.");
     }
   });
 
@@ -966,7 +1062,7 @@ export function registerCodexBrowserHandlers() {
     if (target.currentUrl === event.url || trackedNavigation(run, event)) return;
     target.currentUrl = event.url;
     run.pageRuntime?.invalidate();
-    if (run.pendingProof || run.verification) loseBinding(run, "document_changed");
+    if (run.pendingProof || run.verification || run.preparingAdapters) loseBinding(run, "document_changed");
   }
   chrome.webNavigation.onHistoryStateUpdated.addListener(sameDocumentNavigation);
   chrome.webNavigation.onReferenceFragmentUpdated.addListener(sameDocumentNavigation);

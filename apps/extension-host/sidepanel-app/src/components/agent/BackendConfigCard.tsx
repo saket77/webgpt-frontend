@@ -119,10 +119,10 @@ export function BackendConfigCard() {
           </Button>
         </Group>
 
-        {config?.codexBrowserLocal && (
+        {config?.codexBrowserAvailable && (
           <Switch
             label="Use Classic planner"
-            description="Applies to new local browser runs."
+            description="Applies to new browser runs."
             checked={preferClassic}
             onChange={(event) => void updatePlannerPreference(event.currentTarget.checked)}
             disabled={isBusy}

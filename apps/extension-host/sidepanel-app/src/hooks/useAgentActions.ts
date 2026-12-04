@@ -80,11 +80,11 @@ async function sendToWorker<T = any>(message: any): Promise<T> {
   });
 }
 
-export async function isLocalCodexBrowserConfigured() {
-  const response = await sendToWorker<{ ok?: boolean; config?: { codexBrowserLocal?: boolean } }>({
+export async function isCodexBrowserConfigured() {
+  const response = await sendToWorker<{ ok?: boolean; config?: { codexBrowserAvailable?: boolean } }>({
     type: "WEBGPT_GET_BACKEND_CONFIG",
   });
-  return response?.ok === true && response.config?.codexBrowserLocal === true;
+  return response?.ok === true && response.config?.codexBrowserAvailable === true;
 }
 
 export function useAgentActions() {

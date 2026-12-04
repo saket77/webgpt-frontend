@@ -8,7 +8,7 @@ import {
 } from "../hooks/useAgentLaunchRequest";
 import {
   adapterMintStatusText,
-  isLocalCodexBrowserConfigured,
+  isCodexBrowserConfigured,
   readClassicPlannerPreference,
   type AdapterMintOutcome,
   type AdapterMintPhase,
@@ -1108,7 +1108,7 @@ export function useAgentRunController({
         Boolean(overrides.attachments?.length);
       if (!requiresClassic &&
           !await readClassicPlannerPreference() &&
-          await isLocalCodexBrowserConfigured()) {
+          await isCodexBrowserConfigured()) {
         return startAgentAfterPreRunChecks({ ...overrides, surface }, tabId);
       }
 

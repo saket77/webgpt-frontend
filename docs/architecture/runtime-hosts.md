@@ -82,7 +82,7 @@ It owns:
 - Browserbase Live View URL reporting
 - CLI/API entrypoint for cloud runs and bench tests
 
-The Browserbase host does not inject `agent.js`. It calls `WebGPTExtractState` and `WebGPTRunner` directly through Playwright `frame.evaluate`.
+The Classic Browserbase host calls `WebGPTExtractState` and `WebGPTRunner` through Playwright `frame.evaluate`.
 
 Live runs require:
 
@@ -92,6 +92,15 @@ BROWSERBASE_PROJECT_ID
 ```
 
 These can be supplied through the shell or ignored `.env.local` files at the repository root or `apps/browserbase-host/.env.local`.
+
+The interactive `--planner codex` CLI attaches to an existing Browserbase page
+through a page-scoped CDP session. It passes that transport and the verified
+built extension assets to the same page verifier as Chrome. The local planner
+package owns the shared Codex conversation, Pomerado, Guardian, adapter
+registry, and trace. Browserbase checks the selected document before and after
+operations. A new chat picks up a fresh document and can reuse the verified
+adapter from the same registry. The deployed queue continues to use its Classic
+runner. See [local Codex setup](../../README.md#local-codex-on-an-existing-browserbase-page).
 
 ## Host Feature Matrix
 
@@ -171,7 +180,8 @@ need observation between typing and selecting newly revealed options.
 The plugin owns teaching mode, privacy-safe model projection, private recording,
 logical final report validation, and a separate host-only artifact upload. The
 page package owns DOM mechanics and schemas, not upload policy or adapter
-generation. Teaching does not change extension or Browserbase planner loops.
+generation. The Chrome extension and Browserbase Codex CLI share the local
+planner's teaching coordinator and reviewed adapter registry format.
 The backend's `/teaching-artifacts` API is a temporary memory-only evidence store,
 separate from planner run sessions and successful-run replay artifacts.
 

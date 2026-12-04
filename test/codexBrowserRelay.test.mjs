@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { setImmediate, setTimeout } from "node:timers/promises";
 import test from "node:test";
 import {
   codexBrowserSocketUrl,
+  preloadHostedRegistry,
   registerCodexBrowserHandlers,
   restoreCodexBrowserSession,
   sendCodexChat,
   startCodexBrowserRun,
   stopCodexBrowserRun,
 } from "../apps/extension-host/src/background/runtime/codexBrowser.js";
-import { STORAGE_KEY } from "../apps/extension-host/src/background/config.js";
+import { runtimeIdentity } from "../apps/extension-host/src/background/runtime/codexPageRuntime.js";
+import { DEFAULT_API_BASE_URL, STORAGE_KEY } from "../apps/extension-host/src/background/config.js";
 import { getEmptySession, getSession, replaceSession } from "../apps/extension-host/src/background/state/sessionStore.js";
 
 function chromeEvent() {
@@ -20,13 +23,15 @@ function chromeEvent() {
   };
 }
 
-function simulateChrome(t, { evaluate } = {}) {
+function simulateChrome(t, { evaluate, registryGrant, resolveRegistry, socketCredential } = {}) {
   const tabId = 8;
   const frame = { documentId: "chrome-document-1", url: "https://example.test/demo" };
   const calls = [];
   const notifications = [];
   const storage = {};
   const admission = [];
+  const registry = [];
+  const preload = [];
   const chromeApi = {
     debugger: {
       onEvent: chromeEvent(),
@@ -54,6 +59,7 @@ function simulateChrome(t, { evaluate } = {}) {
       onCreated: chromeEvent(),
       onRemoved: chromeEvent(),
       async get(id) { return { id, active: true, status: "complete" }; },
+      async query() { return [{ id: tabId }]; },
     },
     webNavigation: {
       onBeforeNavigate: chromeEvent(),
@@ -88,6 +94,7 @@ function simulateChrome(t, { evaluate } = {}) {
     constructor(url) {
       this.url = url;
       FakeWebSocket.last = this;
+      calls.push(["socket", url]);
     }
     addEventListener(type, callback) { this.listeners.set(type, callback); }
     open() {
@@ -109,10 +116,20 @@ function simulateChrome(t, { evaluate } = {}) {
   globalThis.chrome = chromeApi;
   globalThis.fetch = async (url, options) => {
     if (String(url).startsWith("chrome-extension://fixture/")) return new Response("void 0");
+    if (String(url).endsWith("/adapter-registry/preload")) {
+      preload.push({ url: String(url), options, body: JSON.parse(options.body) });
+      return Response.json({ ok: true, adapters: [] });
+    }
+    if (String(url).endsWith("/adapter-registry/resolve")) {
+      const request = { url: String(url), options, body: JSON.parse(options.body) };
+      registry.push(request);
+      calls.push(["registry", request.url]);
+      return resolveRegistry ? resolveRegistry(request) : Response.json({ ok: true, adapters: [] });
+    }
     admission.push({ url, request: JSON.parse(options.body) });
     return Response.json({
       ok: true, runId: "codex_fixture", plannerClient: "codex",
-      command: { type: "attach_chrome", path: "/codex-browser" },
+      command: { type: "attach_chrome", path: "/codex-browser", registryGrant, socketCredential },
     });
   };
   t.after(async () => {
@@ -125,15 +142,172 @@ function simulateChrome(t, { evaluate } = {}) {
     }
   });
   registerCodexBrowserHandlers();
-  return { tabId, frame, calls, notifications, chromeApi, FakeWebSocket, admission };
+  return { tabId, frame, calls, notifications, chromeApi, FakeWebSocket, admission, registry, preload };
 }
 
-test("Codex sockets stay on loopback and use the planner's adjacent port", () => {
+test("Codex uses same-origin WSS for the configured hosted service and adjacent ports on loopback", () => {
   assert.equal(codexBrowserSocketUrl("http://localhost:3000"), "ws://127.0.0.1:3001/codex-browser");
   assert.equal(codexBrowserSocketUrl("http://127.0.0.1:3110"), "ws://127.0.0.1:3111/codex-browser");
   assert.equal(codexBrowserSocketUrl("http://127.0.0.1:65535"), null);
   assert.equal(codexBrowserSocketUrl("https://planner.example.test"), null);
   assert.equal(codexBrowserSocketUrl("http://localhost:3000/backend"), null);
+  assert.equal(codexBrowserSocketUrl(DEFAULT_API_BASE_URL),
+    "wss://webgpt-backend-production.up.railway.app/codex-browser");
+  assert.equal(codexBrowserSocketUrl(DEFAULT_API_BASE_URL + "/other"), null);
+  assert.equal(codexBrowserSocketUrl(DEFAULT_API_BASE_URL + ".example.test"), null);
+});
+
+const localBackendUrl = "http://localhost:3000";
+const registryGrant = { registryUrl: "/adapter-registry/resolve", credential: "b".repeat(64) };
+const registryCandidateSource = `(() => {
+  window.WebGPTContentAdapters.register({
+    id: "example.results", provides: { "results.read": "read_results" },
+    match() { return true; }, enhanceState({ state }) { return state; },
+    provideTools() { return [{ schema: { name: "read_results" }, execution: { realm: "page", effect: "read" } }]; }
+  });
+  window.WebGPTConnectorTools.register("read_results", () => ({ ok: true }));
+})();`;
+const registryCandidate = {
+  ...runtimeIdentity, origin: "https://example.test", pathPrefix: "/demo", adapterId: "example.results",
+  requiredToolName: "read_results", requiredCapability: "results.read", allowedTools: ["read_results"],
+  allowedEffects: ["read"], executionPolicy: { checks: [{ kind: "visible", selector: "#results", fieldKey: "results" }] },
+  source: registryCandidateSource, sha256: createHash("sha256").update(registryCandidateSource).digest("hex"),
+  draftId: "draft_a0f3e145-f487-40f0-9ba3-962261cd65a5",
+};
+
+async function until(condition) {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (await condition()) return;
+    await setTimeout(5);
+  }
+  assert.fail("The expected Chrome startup transition did not occur.");
+}
+
+test("hosted startup preloads metadata without attaching, then uses scoped registry resolution and typed browser commands", async t => {
+  const socketCredential = "a".repeat(64);
+  const { tabId, frame, calls, FakeWebSocket, admission, registry, preload } = simulateChrome(t, {
+    socketCredential, registryGrant,
+    resolveRegistry: () => Response.json({ ok: true, adapters: [registryCandidate] }),
+  });
+  frame.url += "?session=private#private";
+  await preloadHostedRegistry();
+  assert.equal(preload[0].url, DEFAULT_API_BASE_URL + "/adapter-registry/preload");
+  assert.equal(preload[0].options.headers.authorization, undefined);
+  assert.equal(preload[0].body.browserContext.url, "https://example.test/demo");
+  assert.match(preload[0].body.profileId, /^[a-f0-9]{64}$/u);
+  assert.deepEqual(calls, []);
+
+  await startCodexBrowserRun(tabId, "Read the results", DEFAULT_API_BASE_URL);
+  await until(() => FakeWebSocket.last);
+  const socket = FakeWebSocket.last;
+  socket.open();
+  await until(() => socket.sent.length);
+  assert.equal(admission[0].request.browserContext.profileId, preload[0].body.profileId);
+  assert.equal(registry[0].body.browserContext.url, frame.url);
+  assert.equal(socket.url, "wss://webgpt-backend-production.up.railway.app/codex-browser");
+  assert.equal(socket.sent[0].socketCredential, socketCredential);
+  assert.deepEqual(socket.sent[0].preparedAdapters, [{ draftId: registryCandidate.draftId, sha256: registryCandidate.sha256 }]);
+  const browserCommandCount = calls.length;
+  socket.receive({ type: "cdp", id: 1, method: "Runtime.evaluate", params: { expression: "1" } });
+  await until(() => socket.sent.length > 1);
+  assert.deepEqual(socket.sent[1], { type: "cdp_result", id: 1, error: "This browser operation requires the WebGPT host." });
+  assert.equal(calls.length, browserCommandCount);
+});
+
+test("hosted Chrome checks the connection grant before attaching", async t => {
+  const { tabId, calls, FakeWebSocket } = simulateChrome(t);
+  await assert.rejects(startCodexBrowserRun(tabId, "Read results", DEFAULT_API_BASE_URL), /did not admit/);
+  assert.deepEqual(calls, []);
+  assert.equal(FakeWebSocket.last, undefined);
+});
+
+test("hosted startup queries the registry when Chrome has no web document", async t => {
+  const { frame, calls, preload } = simulateChrome(t);
+  frame.url = "chrome://newtab/";
+  await preloadHostedRegistry();
+  assert.equal(preload.length, 1);
+  assert.equal(preload[0].body.browserContext, undefined);
+  assert.deepEqual(preload[0].body.runtimeIdentity, runtimeIdentity);
+  assert.deepEqual(calls, []);
+});
+
+test("Chrome mounts the admitted registry bundle before opening Codex and sends only exact references", async t => {
+  for (const adapters of [[registryCandidate], []]) {
+    await t.test(adapters.length ? "with a saved adapter" : "with an empty registry", async context => {
+      const { tabId, frame, calls, FakeWebSocket, admission, registry } = simulateChrome(context, {
+        registryGrant, resolveRegistry: () => Response.json({ ok: true, adapters }),
+      });
+      await startCodexBrowserRun(tabId, "Read the results", localBackendUrl);
+      await until(() => FakeWebSocket.last);
+      assert.deepEqual(registry.map(({ url, body }) => ({ url, body })), [{
+        url: localBackendUrl + registryGrant.registryUrl,
+        body: { host: "chrome", browserContext: { tabId, documentId: frame.documentId, url: frame.url,
+          runtimeIdentity: admission[0].request.browserContext.runtimeIdentity } },
+      }]);
+      assert.equal(registry[0].options.headers.authorization, `Bearer ${registryGrant.credential}`);
+      const methods = calls.map(([method]) => method);
+      assert.ok(methods.indexOf("attach") < methods.indexOf("registry"));
+      assert.equal(methods.at(-1), "socket");
+      const scripts = calls.filter(([method]) => method === "Runtime.evaluate").map(([, , params]) => params.expression);
+      assert.equal(scripts.length, adapters.length);
+      if (adapters.length) assert.ok(scripts[0].includes(registryCandidateSource));
+
+      const socket = FakeWebSocket.last;
+      socket.open();
+      await until(() => socket.sent.length);
+      assert.deepEqual(socket.sent[0].preparedAdapters, adapters.map(({ draftId, sha256 }) => ({ draftId, sha256 })));
+      assert.doesNotMatch(JSON.stringify(socket.sent[0]), new RegExp(registryGrant.credential, "u"));
+    });
+  }
+});
+
+test("Chrome startup detaches without opening Codex when registry startup fails or is interrupted", async t => {
+  await t.test("foreign registry origin", async context => {
+    const { tabId, calls, FakeWebSocket, registry } = simulateChrome(context, {
+      registryGrant: { ...registryGrant, registryUrl: "https://other.test/adapter-registry/resolve" },
+    });
+    await startCodexBrowserRun(tabId, "Read the results", localBackendUrl);
+    await until(async () => (await getSession(tabId)).codexStatus === "failed");
+    assert.equal(registry.length, 0);
+    assert.equal(FakeWebSocket.last, undefined);
+    assert.deepEqual(calls.at(-1), ["detach", { tabId }]);
+  });
+
+  await t.test("mount failure", async context => {
+    const { tabId, calls, FakeWebSocket } = simulateChrome(context, {
+      registryGrant, resolveRegistry: () => Response.json({ ok: true, adapters: [registryCandidate] }),
+      evaluate() { throw new Error("Synthetic mount failure"); },
+    });
+    await startCodexBrowserRun(tabId, "Read the results", localBackendUrl);
+    await until(async () => (await getSession(tabId)).codexStatus === "failed");
+    assert.equal(FakeWebSocket.last, undefined);
+    assert.equal(calls.filter(([method]) => method === "Runtime.evaluate").length, 1);
+    assert.deepEqual(calls.at(-1), ["detach", { tabId }]);
+  });
+
+  for (const interruption of ["Stop", "same-document navigation"]) {
+    await t.test(interruption, async context => {
+      const response = Promise.withResolvers();
+      const { tabId, frame, calls, chromeApi, FakeWebSocket, registry } = simulateChrome(context, {
+        registryGrant, resolveRegistry: () => response.promise,
+      });
+      await startCodexBrowserRun(tabId, "Read the results", localBackendUrl);
+      await until(() => registry.length);
+      if (interruption === "Stop") {
+        assert.equal((await stopCodexBrowserRun(tabId)).codexStatus, "stopped");
+      } else {
+        frame.url = "https://example.test/demo/next";
+        chromeApi.webNavigation.onHistoryStateUpdated.fire({ tabId, frameId: 0, ...frame });
+        await until(async () => (await getSession(tabId)).codexStatus === "failed");
+      }
+      assert.ok(registry[0].options.signal.aborted);
+      response.resolve(Response.json({ ok: true, adapters: [registryCandidate] }));
+      await setImmediate();
+      assert.equal(FakeWebSocket.last, undefined);
+      assert.equal(calls.some(([method]) => method === "Runtime.evaluate"), false);
+      assert.deepEqual(calls.at(-1), ["detach", { tabId }]);
+    });
+  }
 });
 
 test("Codex persists structured activity, correlates phases and retains text-only updates", async t => {
