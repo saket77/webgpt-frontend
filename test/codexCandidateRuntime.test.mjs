@@ -2,23 +2,21 @@ import assert from "node:assert/strict";
 import { createHash, webcrypto } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { setImmediate } from "node:timers/promises";
 import { createContext, runInContext } from "node:vm";
 import { JSDOM } from "jsdom";
 import { parse } from "acorn";
 import { assertScopedAdapterSource } from "../apps/extension-host/src/background/runtime/codexArtifactPolicy.js";
 import {
-  createCodexPageRuntime, resolveAndMountAdapters, runtimeIdentity,
+  chromeRuntimeIdentity as runtimeIdentity, createCodexPageRuntime, resolveAndMountAdapters,
 } from "../apps/extension-host/src/background/runtime/codexPageRuntime.js";
-import {
-  checkBlockers, checkEvidence, plannedWrites, readChecks, readData, runScopedTool,
-} from "../apps/extension-host/src/background/runtime/codexVerification.js";
+import { reviewedToolSha256 } from "@webgpt-mundhada/page-runtime/browser-session";
 
 const runtimeRoot = new URL("../packages/page-runtime/src/", import.meta.url);
-function mockPageRuntimeFileFetch(t) {
-  t.mock.method(globalThis, "fetch", async file => ({
-    ok: true, text: () => readFile(new URL(file, runtimeRoot), "utf8"),
-  }));
+
+async function reviewedCandidate(candidate, reviewedTool) {
+  const sha256 = createHash("sha256").update(candidate.source).digest("hex");
+  return { ...runtimeIdentity, ...candidate, sha256, reviewedTool,
+    reviewedToolSha256: await reviewedToolSha256(sha256, reviewedTool) };
 }
 
 test("the startup registry validates every exact candidate before mounting", async t => {
@@ -33,13 +31,12 @@ test("the startup registry validates every exact candidate before mounting", asy
       provides: { "${requiredCapability}": "${requiredToolName}" } });
     window.WebGPTConnectorTools.register("${requiredToolName}", () => ({ ok: true }));
   })();`;
-  const candidate = {
-    ...runtimeIdentity, source, sha256: createHash("sha256").update(source).digest("hex"),
-    adapterId, requiredCapability, requiredToolName, allowedTools: [requiredToolName], allowedEffects: ["read"],
+  const checks = [{ kind: "visible", fieldKey: "catalog", selector: "main" }];
+  const candidate = await reviewedCandidate({
+    source, adapterId, requiredCapability, requiredToolName, allowedTools: [requiredToolName], allowedEffects: ["read"],
     origin: new URL(binding.url).origin, pathPrefix: "/catalog",
     draftId: "draft_3468b058-64d6-4c58-9cba-1828e236c74f",
-    executionPolicy: { checks: [{ kind: "visible", fieldKey: "catalog", selector: "main" }] },
-  };
+  }, { name: requiredToolName, description: "Read a catalog", effect: "read", inputSchema: { type: "object" }, checks });
   const mounted = [];
   let adapters;
   t.mock.method(globalThis, "fetch", async (url, init) => {
@@ -48,11 +45,11 @@ test("the startup registry validates every exact candidate before mounting", asy
     assert.equal(init.redirect, "error");
     assert.equal(init.cache, "no-store");
     assert.equal(init.headers.authorization, "Bearer scoped-test-token");
-    assert.deepEqual(JSON.parse(init.body), { host: "browserbase", browserContext: { ...document, runtimeIdentity } });
+    assert.deepEqual(JSON.parse(init.body), { host: "chrome", browserContext: { ...document, runtimeIdentity } });
     return { ok: true, json: async () => ({ ok: true, adapters }) };
   });
   const resolve = mount => resolveAndMountAdapters({
-    registryUrl, credential: "scoped-test-token", hostKind: "browserbase", binding, runtimeIdentity,
+    registryUrl, credential: "scoped-test-token", hostKind: "chrome", binding, runtimeIdentity,
     mount: mount || (async approved => {
       mounted.push(approved);
       return { mounted: true, adapterSha256: approved.sha256 };
@@ -60,8 +57,9 @@ test("the startup registry validates every exact candidate before mounting", asy
   });
   adapters = [candidate, { ...candidate, source: source + "\n" }];
   await assert.rejects(resolve, { code: "ADAPTER_SHA_MISMATCH" });
-  adapters = [{ ...candidate, navigationTransitions: [{}] }];
-  await assert.rejects(resolve, /incompatible adapter scope/u);
+  const { reviewedTool, ...legacy } = candidate;
+  adapters = [legacy];
+  await assert.rejects(resolve, { code: "ADAPTER_REVIEW_REQUIRED" });
   assert.deepEqual(mounted, []);
 
   adapters = [candidate];
@@ -221,82 +219,30 @@ test("candidate preflight requires the exact publishable capability and tool wit
   await checkRejected({ requiredToolName: "different_tool" }, "ADAPTER_DECLARATION_INVALID");
 });
 
-test("candidate preview distinguishes a pre-injection rejection, a Chrome eval failure, and a missing live tool", async t => {
-  const url = "https://example.test/notes";
-  const requiredToolName = "read_note";
-  const requiredCapability = "notes.read";
-  const scope = { origin: "https://example.test", pathPrefix: "/notes", adapterId: "example.notes",
-    requiredToolName, requiredCapability, allowedTools: [requiredToolName], allowedEffects: ["read"] };
-  const acceptance = { toolName: requiredToolName, requiredCapability, input: {},
-    checks: [{ kind: "visible", fieldKey: "note", selector: "#note" }] };
-  const attached = { tabId: 1, frameId: "frame", documentId: "document" };
-  const runtime = createCodexPageRuntime({ goal: "Read note", primary: attached, isStopped: () => false,
-    requireDocument: () => ({ url, documentId: attached.documentId }) });
-  let nextContext = 0;
-  let candidateMounts = 0;
-  let canMount = false;
-  let worldNames = [];
-  mockPageRuntimeFileFetch(t);
-  const originalChrome = globalThis.chrome;
-  globalThis.chrome = {
-    runtime: { getURL: file => file },
-    debugger: {
-      async sendCommand(_target, method, { expression, worldName }) {
-        if (method === "Page.createIsolatedWorld") {
-          worldNames.push(worldName);
-          return { executionContextId: ++nextContext };
-        }
-        if (/sourceURL=webgpt-codex:\/\/runtime\/candidate-[a-f0-9]{64}\.js/u.test(expression)) {
-          candidateMounts += 1;
-          return canMount ? {} : { exceptionDetails: { text: "Private raw eval message" } };
-        }
-        if (expression.includes("getAdapterProvides")) {
-          return { result: { value: { state: { connectorTools: [] }, handlers: [requiredToolName],
-            routes: {}, provides: { [requiredCapability]: requiredToolName } } } };
-        }
-        return { result: { value: { connectorTools: [] } } };
-      },
-    },
-  };
-  t.after(() => { globalThis.chrome = originalChrome; });
-  const preview = async (source, declaration = scope) => {
-    const { binding } = await runtime.handle("observe", { teaching: true });
-    const candidate = { ...runtimeIdentity, ...declaration, source, sha256: createHash("sha256").update(source).digest("hex"),
-      draftId: "draft_3468b058-64d6-4c58-9cba-1828e236c74f" };
-    const { verification } = await runtime.handle("verify_candidate", {
-      scope: declaration, candidate, acceptance: { ...acceptance, requiredCapability: declaration.requiredCapability },
-      observationId: binding.observationId });
-    assert.equal(verification.passed, false);
-    assert.deepEqual(verification.checks, []);
-    return verification;
-  };
-  const validation = await preview(`(() => { document.body.click(); })();`);
-  assert.equal(validation.stage, "validation");
-  assert.equal(validation.code, "ADAPTER_SOURCE_POLICY_REJECTED");
-  assert.equal(candidateMounts, 0);
-  assert.equal(worldNames.length, 1);
-
-  const malformedCapability = await preview(`(() => {})();`, { ...scope, requiredCapability: "notes.open_note.read" });
-  assert.equal(malformedCapability.stage, "validation");
-  assert.equal(malformedCapability.code, "ADAPTER_BINDING_INVALID");
-  assert.equal(candidateMounts, 0);
-  assert.equal(worldNames.length, 1);
-
-  const mount = await preview(`(() => {})();`);
-  assert.equal(mount.stage, "mount");
-  assert.equal(mount.code, "ADAPTER_MOUNT_FAILED");
-  assert.doesNotMatch(mount.observed, /Private raw eval message/u);
-  assert.equal(candidateMounts, 1);
-
-  canMount = true;
-  const route = await preview(`(() => {})();`);
-  assert.equal(route.stage, "route");
-  assert.equal(route.code, "ADAPTER_TOOL_NOT_ADVERTISED");
-  assert.match(route.observed, /did not advertise the reviewed tool/u);
-  assert.equal(candidateMounts, 2);
+test("the Chrome host rejects legacy candidates before any injection", async () => {
+  const origin = "https://workspace.example.test";
+  const url = origin + "/editor";
+  const primary = { tabId: 1, documentId: "document-1" };
+  const runtime = createCodexPageRuntime({
+    primary, isStopped: () => false,
+    requireDocument: () => ({ url, documentId: primary.documentId }),
+    frameInspectionDriver: {}, sendCommand: () => assert.fail("Do not inject legacy source"),
+  });
+  const candidate = { origin, adapterId: "workspace.editor", pathPrefix: "/editor",
+    requiredCapability: "workspace.editor.read", requiredToolName: "read_editor",
+    source: "(() => {})();" };
+  await assert.rejects(runtime.handle("load_adapter", { candidate }), { code: "ADAPTER_REVIEW_REQUIRED" });
+  const report = await runtime.handle("verify_candidate", {
+    candidate, scope: candidate, acceptance: { requiredCapability: candidate.requiredCapability,
+      toolName: candidate.requiredToolName, input: {} },
+    operationId: "legacy-preview",
+  });
+  assert.equal(report.verification.code, "ADAPTER_REVIEW_REQUIRED");
+  assert.equal(report.verification.passed, false);
+  assert.deepEqual((await runtime.handle("list_site_tools")).mountedTools, []);
 });
 
-test("injected browser transport verifies and reuses a reviewed adapter through actual runtime layers", async t => {
+test("the Chrome host verifies and reuses a named tool even when page extraction fails", async t => {
   const origin = "https://workspace.example.test";
   const url = origin + "/editor";
   const adapterId = "workspace.drafts";
@@ -305,7 +251,7 @@ test("injected browser transport verifies and reuses a reviewed adapter through 
   const scope = { origin, pathPrefix: "/editor", adapterId, requiredCapability, requiredToolName,
     allowedTools: [requiredToolName], allowedEffects: ["write"] };
   const draft = "Unpublished heading 🌱";
-  const acceptance = { requiredCapability, toolName: requiredToolName, input: { fieldValues: { heading: draft } },
+  const acceptance = { requiredCapability, toolName: requiredToolName, input: { heading: draft },
     checks: [
       { kind: "empty", fieldKey: "heading", selector: "#heading" },
       { kind: "committed", fieldKey: "heading", selector: "#heading", equals: draft },
@@ -320,45 +266,46 @@ test("injected browser transport verifies and reuses a reviewed adapter through 
       },
       enhanceState({ state }) { return state; },
       provideTools({ document }) {
-        const editor = document.querySelector("#heading");
-        if (!editor || editor.value !== "") return [];
-        return [{ schema: { name: "${requiredToolName}", description: "Draft a heading" },
-          execution: { realm: "page", effect: "write" } }];
+        return [];
       }
     });
     window.WebGPTConnectorTools.register("${requiredToolName}", async (action, ctx) => {
-      let editor;
-      for (const element of document.querySelectorAll("#heading")) {
-        if (!element.isConnected) continue;
-        editor = element;
-        break;
-      }
-      if (!editor) return { ok: false };
-      await ctx.primitives.fillElement(editor, action.fieldValues.heading);
+      const editor = ctx.primitives.resolveElement("heading");
+      const entry = Object.entries(action).find(item => item[0] === "heading");
+      if (!editor || !entry) return { ok: false };
+      await ctx.primitives.fillElement(editor, entry[1]);
       return { ok: true };
     });
   })();`;
-  const candidate = { ...scope, ...runtimeIdentity, source, sha256: createHash("sha256").update(source).digest("hex"),
-    draftId: "draft_3468b058-64d6-4c58-9cba-1828e236c74f" };
+  const candidate = await reviewedCandidate({ ...scope, source, draftId: "draft_3468b058-64d6-4c58-9cba-1828e236c74f" }, {
+    name: requiredToolName, description: "Draft a heading", effect: "write",
+    inputSchema: { type: "object", required: ["heading"], properties: { heading: { type: "string" } } },
+    checks: acceptance.checks.map(({ equals, ...check }) => {
+      if (check.fieldKey !== "heading") return check;
+      return { ...check, shadowHosts: ["#editor"],
+        ...(check.kind === "committed" && { inputPath: ["heading"] }) };
+    }),
+  });
   const documents = new Map();
   const documentIds = new Map();
   const worlds = new Map();
   const postObservationFailures = new Map();
   const postWitnessFailures = new Set();
-  const lostWriteReceipts = new Set();
   const settledActions = new Set();
   const writeCounts = new Map();
   const addDocument = tabId => {
     const { window } = new JSDOM(`<!doctype html><title>Editor</title>
-      <label for="heading">Heading</label><textarea id="heading"></textarea>
+      <section id="editor"></section>
       <section class="published"><article>Existing record</article></section>`,
     { url, runScripts: "outside-only" });
+    window.document.querySelector("#editor").attachShadow({ mode: "open" }).innerHTML =
+      '<label for="heading">Heading</label><textarea id="heading"></textarea>';
     const rect = { x: 0, y: 0, left: 0, top: 0, width: 120, height: 64, right: 120, bottom: 64 };
     window.Element.prototype.getBoundingClientRect = () => rect;
     window.Element.prototype.getClientRects = () => [rect];
     window.Element.prototype.scrollIntoView = () => {};
     writeCounts.set(tabId, 0);
-    window.document.querySelector("#heading").addEventListener("input", () => {
+    window.document.querySelector("#editor").shadowRoot.querySelector("#heading").addEventListener("input", () => {
       writeCounts.set(tabId, writeCounts.get(tabId) + 1);
     });
     documents.set(tabId, window);
@@ -396,14 +343,13 @@ test("injected browser transport verifies and reuses a reviewed adapter through 
     assert.equal(method, "Runtime.evaluate");
     const world = worlds.get(contextId);
     assert.equal(world.target, target);
-    const write = expression.includes("function runScopedTool");
-    if (write && lostWriteReceipts.delete(tabId)) throw new Error("Synthetic lost write receipt.");
-    if (settledActions.has(tabId) && expression.includes("function readChecks") && postWitnessFailures.delete(tabId)) {
+    const write = expression.includes("function runReviewedHandler");
+    if (settledActions.has(tabId) && expression.includes("function readScopedCheck") && postWitnessFailures.delete(tabId)) {
       throw new Error("Synthetic failure reading the exact verification targets after the write.");
     }
     const remainingFailures = postObservationFailures.get(tabId);
     if (remainingFailures && expression.includes("state.connectorTools =") &&
-        documents.get(tabId).document.querySelector("#heading").value) {
+        documents.get(tabId).document.querySelector("#editor").shadowRoot.querySelector("#heading").value) {
       postObservationFailures.set(tabId, remainingFailures - 1);
       throw new Error("Synthetic failure refreshing page state after a write.");
     }
@@ -412,6 +358,21 @@ test("injected browser transport verifies and reuses a reviewed adapter through 
     return { result: { value: value === undefined ? undefined : JSON.parse(JSON.stringify(value)) } };
   }
 
+  const frames = new Map();
+  const frameInspectionDriver = {
+    async resolveFrame(target, framePath, realm) {
+      assert.deepEqual(framePath, []);
+      const key = target.documentId + ":" + realm;
+      if (!frames.has(key)) {
+        const { executionContextId: contextId } = await sendCommand(target, "Page.createIsolatedWorld", { frameId: target.frameId });
+        frames.set(key, { ...target, contextId, url });
+      }
+      return frames.get(key);
+    },
+    async evaluate(target, frame, expression) {
+      return (await sendCommand(target, "Runtime.evaluate", { contextId: frame.contextId, expression })).result.value;
+    },
+  };
   const createRuntime = (primary, readAsset = readRuntimeAsset) => createCodexPageRuntime({
     goal: "Draft a heading", primary, isStopped: () => false,
     requireDocument: target => {
@@ -419,43 +380,25 @@ test("injected browser transport verifies and reuses a reviewed adapter through 
       return { url, documentId: target.documentId };
     },
     openVerification: () => addDocument(2),
-    sendCommand, readAsset,
+    sendCommand, readAsset, frameInspectionDriver,
   });
-  const value = tabId => documents.get(tabId).document.querySelector("#heading").value;
+  const value = tabId => documents.get(tabId).document.querySelector("#editor").shadowRoot.querySelector("#heading").value;
   const runtime = createRuntime(addDocument(1));
   assert.deepEqual(await runtime.handle("check_candidate_source", {
     source, adapterId, requiredCapability, requiredToolName, fieldKeys: ["heading", "published"],
   }), { allowed: true });
-  const heading = documents.get(1).document.querySelector("#heading");
+  const heading = documents.get(1).document.querySelector("#editor").shadowRoot.querySelector("#heading");
   heading.value = "Existing draft";
-  const invalidObservation = await runtime.handle("observe", { teaching: true });
-  const blockerProbeSource = source.replace('if (!editor || editor.value !== "") return [];', 'if (!editor) return [];');
-  const invalid = await runtime.handle("verify_candidate", {
-    scope, candidate: { ...candidate, source: blockerProbeSource,
-      sha256: createHash("sha256").update(blockerProbeSource).digest("hex"),
-    }, observationId: invalidObservation.binding.observationId,
-    acceptance: { ...acceptance, checks: acceptance.checks.map(check => check.kind === "unchanged"
-      ? { ...check, selector: "[" } : check) },
-  });
-  assert.equal(invalid.verification.stage, "preconditions");
-  assert.equal(invalid.verification.code, "ELEMENT_IDENTITIES_UNAVAILABLE");
-  assert.equal(invalid.verification.fieldKey, "published");
-  assert.match(invalid.verification.observed, /selector.*invalid/u);
+  const blocked = await runtime.handle("verify_candidate", { scope, candidate, acceptance, operationId: "existing-draft" });
+  assert.equal(blocked.verification.code, "FIELD_NOT_EMPTY");
   assert.equal(value(1), "Existing draft");
   heading.value = "";
 
-  const scopeObservation = await runtime.handle("observe", { teaching: true });
   postObservationFailures.set(1, 1);
-  const preview = await runtime.handle("verify_candidate", { scope, candidate, acceptance,
-    observationId: scopeObservation.binding.observationId });
+  const preview = await runtime.handle("verify_candidate", { scope, candidate, acceptance, operationId: "preview" });
   assert.equal(preview.verification.passed, true, JSON.stringify(preview.verification));
-  assert.deepEqual(preview.verification.invocation, {
-    adapterId, capability: requiredCapability, toolName: requiredToolName,
-    observationId: scopeObservation.binding.observationId,
-  });
-  assert.deepEqual(preview.mountedTools, []);
-  assert.notEqual(preview.binding.observationId, scopeObservation.binding.observationId);
-  assert.equal(postObservationFailures.get(1), 0);
+  assert.equal(preview.postObservationUnavailable, true);
+  assert.equal(preview.binding.documentId, "document-1");
   assert.equal(writeCounts.get(1), 1);
   assert.equal(value(1), draft);
 
@@ -463,302 +406,44 @@ test("injected browser transport verifies and reuses a reviewed adapter through 
   assert.equal((await runtime.handle("inspect_verification", { candidate, acceptance })).ready, true);
   const fresh = await runtime.handle("load_adapter", { candidate, acceptance, verification: true });
   const action = { type: requiredToolName, ...acceptance.input };
-  assert.deepEqual(fresh.mountedTools, [{ name: requiredToolName, sha256: candidate.sha256 }]);
-  const applied = await runtime.handle("run_actions", { observationId: fresh.binding.observationId, actions: [action] });
+  assert.equal(fresh.mountedTools[0].reviewedToolSha256, candidate.reviewedToolSha256);
+  assert.equal(fresh.binding.observationId, undefined);
+  const applied = await runtime.handle("run_actions", { actions: [action], operationId: "fresh" });
   assert.equal(applied.execution.ok, true, JSON.stringify(applied.execution));
-  assert.deepEqual(applied.mountedTools, []);
   const verified = await runtime.handle("verify_workflow", { candidate, acceptance });
   assert.equal(verified.verification.passed, true);
   const verifiedAgain = await runtime.handle("verify_workflow", { candidate, acceptance });
   assert.deepEqual(verifiedAgain.verification, verified.verification);
-  assert.notEqual(verifiedAgain.binding.observationId, verified.binding.observationId);
   assert.equal(writeCounts.get(2), 1);
   assert.equal(value(2), draft);
   runtime.invalidate();
-  await assert.rejects(() => runtime.handle("verify_workflow", { candidate, acceptance }), /no exact reviewed adapter action/u);
+  await assert.rejects(runtime.handle("verify_workflow", { candidate, acceptance }), /no exact reviewed adapter action/u);
 
-  const reuseAssetReads = new Map();
-  const reused = createRuntime(addDocument(3), assetReader(reuseAssetReads));
-  const approved = { ...candidate, executionPolicy: { checks: acceptance.checks } };
-  const worldCount = worlds.size;
-  const preparedMount = await reused.handle("load_adapter", { candidate: approved, mountOnly: true });
-  assert.deepEqual(preparedMount, { mounted: true, adapterSha256: candidate.sha256 });
-  assert.equal(worlds.size, worldCount + 1);
-  await reused.handle("load_adapter", { candidate: approved, mountOnly: true });
-  assert.equal(worlds.size, worldCount + 1);
-  await assert.rejects(() => reused.handle("run_actions", { actions: [action] }), /fresh observation/u);
-  const active = await reused.handle("observe");
-  assert.equal(worlds.size, worldCount + 2);
-  const replay = await reused.handle("run_actions", { observationId: active.binding.observationId,
-    actions: [{ type: requiredToolName, fieldValues: { heading: "A different draft" } }] });
+  const reused = createRuntime(addDocument(3));
+  assert.deepEqual(await reused.handle("load_adapter", { candidate, mountOnly: true }), {
+    mounted: true, adapterSha256: candidate.sha256,
+  });
+  const replay = await reused.handle("run_actions", { operationId: "new-heading",
+    actions: [{ type: requiredToolName, heading: "A different draft" }] });
   assert.equal(replay.execution.ok, true, JSON.stringify(replay.execution));
   assert.equal(replay.execution.adapterSha256, candidate.sha256);
   assert.equal(value(3), "A different draft");
-  assert.deepEqual(reuseAssetReads, assetReads);
-
   documentIds.set(3, "replacement-document");
-  await assert.rejects(() => reused.handle("run_actions", { observationId: replay.binding.observationId, actions: [action] }),
+  await assert.rejects(reused.handle("run_actions", { operationId: "stale-heading", actions: [action] }),
     /tab navigated to a new document/u);
   assert.equal(writeCounts.get(3), 1);
 
-  const unavailable = createRuntime(addDocument(4));
-  const prior = await unavailable.handle("observe", { teaching: true });
-  postObservationFailures.set(4, 2);
-  const withoutSnapshot = await unavailable.handle("verify_candidate", { scope, candidate, acceptance,
-    observationId: prior.binding.observationId });
-  assert.equal(withoutSnapshot.postObservationUnavailable, true);
-  assert.equal(withoutSnapshot.binding, undefined);
-  assert.equal(withoutSnapshot.verification.passed, true);
-  assert.equal(withoutSnapshot.verification.uncertain, undefined);
-  assert.equal(withoutSnapshot.verification.invocation.observationId, prior.binding.observationId);
-  assert.deepEqual(withoutSnapshot.verification.checks, preview.verification.checks);
-  assert.equal(postObservationFailures.get(4), 0);
-  assert.equal(writeCounts.get(4), 1);
-  assert.equal(value(4), draft);
-
-  const recovered = createRuntime(addDocument(5));
-  const beforeRecovery = await recovered.handle("observe", { teaching: true });
-  postWitnessFailures.add(5);
+  const recovered = createRuntime(addDocument(4));
   const operationId = "preview-reconcile";
-  const ambiguous = await recovered.handle("verify_candidate", { scope, candidate, acceptance, operationId,
-    observationId: beforeRecovery.binding.observationId });
+  postWitnessFailures.add(4);
+  const ambiguous = await recovered.handle("verify_candidate", { scope, candidate, acceptance, operationId });
   assert.equal(ambiguous.verification.uncertain, true);
   assert.equal(ambiguous.verification.recoveryId, operationId);
   const receipt = await recovered.handle("recover_verification", { operationId });
   assert.equal(receipt.status, "confirmed");
   assert.equal(receipt.verification.passed, true);
-  assert.equal(receipt.verification.invocation.observationId, beforeRecovery.binding.observationId);
-  assert.equal(writeCounts.get(5), 1);
-  assert.equal(value(5), draft);
+  assert.equal(writeCounts.get(4), 1);
+  assert.equal(value(4), draft);
   assert.deepEqual(await recovered.handle("capture_screenshot"), { data: "Y2hyb21lLWltYWdl", mimeType: "image/jpeg" });
-
-  const noEffect = createRuntime(addDocument(6));
-  const noEffectObserved = await noEffect.handle("observe", { teaching: true });
-  const noEffectSource = source.replace("await ctx.primitives.fillElement(editor, action.fieldValues.heading);", "");
-  const noEffectCandidate = { ...candidate, source: noEffectSource,
-    sha256: createHash("sha256").update(noEffectSource).digest("hex") };
-  const noEffectAcceptance = { ...acceptance,
-    checks: [...acceptance.checks, { kind: "visible", fieldKey: "absent", selector: "#absent" }],
-  };
-  postWitnessFailures.add(6);
-  const noEffectResult = await noEffect.handle("verify_candidate", { scope, candidate: noEffectCandidate,
-    acceptance: noEffectAcceptance, operationId, observationId: noEffectObserved.binding.observationId });
-  assert.equal(noEffectResult.verification.uncertain, true);
-  const unchanged = await noEffect.handle("recover_verification", { operationId });
-  assert.equal(unchanged.status, "unchanged");
-  assert.equal(unchanged.baselineMatches, true);
-  assert.equal(writeCounts.get(6), 0);
-  documents.get(6).document.querySelector("#heading").value = "Manual change";
-  assert.equal((await noEffect.handle("recover_verification", { operationId })).status, "unknown");
-  documents.get(6).document.querySelector("#heading").value = "";
-  assert.equal((await noEffect.handle("recover_verification", { operationId })).status, "unknown");
-
-  const uncertain = createRuntime(addDocument(7));
-  const beforeLoss = await uncertain.handle("observe", { teaching: true });
-  lostWriteReceipts.add(7);
-  const lost = await uncertain.handle("verify_candidate", { scope, candidate, acceptance, operationId,
-    observationId: beforeLoss.binding.observationId });
-  assert.equal(lost.verification.uncertain, true);
-  const missingReceipt = await uncertain.handle("recover_verification", { operationId });
-  assert.equal(missingReceipt.status, "unknown");
-  assert.equal(missingReceipt.baselineMatches, true);
-  assert.equal(writeCounts.get(7), 0);
-  assert.equal((await uncertain.handle("recover_verification", { operationId: "different-operation" })).status, "unknown");
-
-  const uncertainNamedAction = createRuntime(addDocument(8));
-  const mounted = await uncertainNamedAction.handle("load_adapter", {
-    candidate: { ...candidate, executionPolicy: { checks: acceptance.checks } },
-  });
-  postWitnessFailures.add(8);
-  const namedResult = await uncertainNamedAction.handle("run_actions", { observationId: mounted.binding.observationId,
-    actions: [action], operationId });
-  assert.equal(namedResult.execution.uncertain, true);
-  assert.equal(namedResult.execution.recoveryId, operationId);
-  const namedReceipt = await uncertainNamedAction.handle("recover_verification", { operationId });
-  assert.equal(namedReceipt.status, "confirmed");
-  assert.equal(namedReceipt.execution.ok, true);
-  assert.equal(namedReceipt.execution.adapterSha256, candidate.sha256);
-  assert.equal(writeCounts.get(8), 1);
   assert.ok(assetReads.size > 0 && [...assetReads.values()].every(count => count === 1));
-});
-
-test("verified read-only reuse returns only independently scoped values", () => {
-  const checks = [
-    { kind: "visible", fieldKey: "list", selector: "main" },
-    { kind: "value", fieldKey: "total", selector: "#total" },
-    { kind: "unchanged", fieldKey: "records", selector: "article" },
-  ];
-  const observed = [
-    { visible: true }, { visible: true, value: "24" }, { identities: ["private DOM identifier"] },
-  ];
-  assert.ok(checkEvidence(checks, observed, observed, [], true).every(check => check.passed));
-  assert.deepEqual(readData(checks, observed), [{ fieldKey: "list", value: true }, { fieldKey: "total", value: "24" }]);
-  assert.equal(checkEvidence(checks, observed, observed, []).find(check => check.kind === "value").passed, false);
-});
-
-test("scoped field writes expire between invocations and settle before returning a receipt", async t => {
-  const { window } = new JSDOM('<textarea id="heading"></textarea>', {
-    url: "https://example.test/notes", runScripts: "outside-only",
-  });
-  t.after(() => window.close());
-  window.Element.prototype.getClientRects = () => [{ width: 1 }];
-  const editor = window.document.querySelector("#heading");
-  const writeStarted = Promise.withResolvers();
-  const writeMayFinish = Promise.withResolvers();
-  const attemptedValues = [];
-  window.WebGPTRunnerModules = { primitives: {
-    async fillElement(element, value) {
-      attemptedValues.push(value);
-      if (value === "Latest draft") {
-        writeStarted.resolve();
-        await writeMayFinish.promise;
-      }
-      element.value = value;
-    },
-  } };
-  let earlierFill;
-  let rejectedExpiredWrite = false;
-  window.WebGPTConnectorTools = {
-    async run(_name, action, { primitives }) {
-      const { heading } = action.fieldValues;
-      if (heading === "Earlier draft") {
-        earlierFill = primitives.fillElement;
-      } else {
-        try {
-          await earlierFill(editor, "Earlier draft");
-        } catch {
-          rejectedExpiredWrite = true;
-        }
-        void primitives.fillElement(editor, heading).catch(() => {});
-      }
-      return { ok: true };
-    },
-  };
-  const run = heading => {
-    const input = { fieldValues: { heading } };
-    const writes = plannedWrites(input, [{ kind: "committed", fieldKey: "heading", selector: "#heading", equals: heading }]);
-    return window.eval(`(${runScopedTool})({},${JSON.stringify({ type: "draft_note", ...input })},${JSON.stringify(writes)})`);
-  };
-  const earlier = await run("Earlier draft");
-  assert.equal(earlier.writes.length, 0);
-  const latest = run("Latest draft");
-  try {
-    await Promise.race([writeStarted.promise, latest.then(() => assert.fail("Receipt returned before the approved write started"))]);
-    const returned = await Promise.race([latest.then(() => true), setImmediate(false)]);
-    assert.equal(returned, false);
-    assert.equal(rejectedExpiredWrite, true);
-    assert.deepEqual(attemptedValues, ["Latest draft"]);
-    assert.equal(editor.value, "");
-  } finally {
-    writeMayFinish.resolve();
-    await latest;
-  }
-  const receipt = await latest;
-  assert.equal(receipt.ok, true);
-  assert.deepEqual([...receipt.writes], ["heading"]);
-  assert.equal(editor.value, "Latest draft");
-});
-
-test("independent checks verify an exact new draft, the empty starting field, and stable record identities", async () => {
-  const dom = new JSDOM(`
-    <section id="notes"><article data-id="first"></article></section>
-    <div id="editor" contenteditable="true" role="textbox"><p><br></p></div>
-    <textarea id="other"></textarea>
-  `, { url: "https://example.test/page-2", runScripts: "outside-only" });
-  const { window } = dom;
-  try {
-    window.TextEncoder = TextEncoder;
-    Object.defineProperty(window.crypto, "subtle", { value: webcrypto.subtle });
-    window.Element.prototype.getClientRects = () => [{ width: 1 }];
-    const editor = window.document.querySelector("#editor");
-    Object.defineProperty(editor, "isContentEditable", { value: true });
-    const message = "Example draft\n\nExact 👋";
-    const checks = [
-      { kind: "visible", fieldKey: "editor", selector: "#editor" },
-      { kind: "empty", fieldKey: "note.body", selector: "#editor" },
-      { kind: "committed", fieldKey: "note.body", selector: "#editor", equals: message },
-      { kind: "unchanged", fieldKey: "published", selector: "#notes article" },
-    ];
-    const input = { fieldValues: { "note.body": message } };
-    const read = () => window.eval(`(${readChecks})(${JSON.stringify(checks)}, "fixture-salt")`);
-    const before = await read();
-    assert.deepEqual(checkBlockers(checks, before), []);
-    assert.throws(() => plannedWrites({ fieldValues: { "note.body": "different" } }, checks), /exact value check/);
-    let primitiveCalls = 0;
-    window.WebGPTRunnerModules = { primitives: {
-      async fillElement(target, value, options) {
-        primitiveCalls += 1;
-        assert.equal(target, editor);
-        assert.equal(options.nativeLineBreaks, true);
-        target.textContent = value;
-      },
-    } };
-    window.WebGPTConnectorTools = {
-      async run(_name, action, context) {
-        await context.primitives.fillElement(editor, action.fieldValues["note.body"]);
-        return { ok: true };
-      },
-    };
-    const run = () => window.eval(`(${runScopedTool})({},${JSON.stringify({ type: "draft_note", ...input })},
-      ${JSON.stringify(plannedWrites(input, checks))})`);
-    const applied = await run();
-    assert.equal(applied.ok, true);
-    assert.equal(applied.attempts, 0);
-    assert.equal(primitiveCalls, 1);
-    assert.ok(checkEvidence(checks, before, await read(), applied.writes).every(check => check.passed));
-    assert.equal(checkEvidence(checks, before, await read(), []).find(check => check.kind === "committed").passed, false);
-    assert.equal((await run()).ok, false);
-    assert.equal(primitiveCalls, 1);
-    assert.equal(checkBlockers(checks, await read())[0].code, "FIELD_NOT_EMPTY");
-
-    const first = window.document.querySelector("article");
-    const next = first.cloneNode(true);
-    first.after(next);
-    assert.equal(checkEvidence(checks, before, await read(), applied.writes).find(check => check.kind === "unchanged").passed, false);
-
-    next.setAttribute("data-id", "next");
-    assert.equal(checkEvidence(checks, before, await read(), applied.writes).find(check => check.kind === "unchanged").passed, false);
-  } finally {
-    window.close();
-  }
-});
-
-test("unchanged checks compare an anonymous container and non-unique rows without returning private text", async t => {
-  function fixture() {
-    const { window } = new JSDOM(`<section class="history">
-      <article data-id="same">Private old content</article><article data-id="same">Private old content</article>
-      <p data-id="stable">Stable content</p>
-    </section><textarea></textarea>`, { url: "https://example.test/notes", runScripts: "outside-only" });
-    window.TextEncoder = TextEncoder;
-    Object.defineProperty(window.crypto, "subtle", { value: webcrypto.subtle });
-    window.Element.prototype.getClientRects = () => [{ width: 1 }];
-    t.after(() => window.close());
-    return window;
-  }
-  const checks = [".history", ".history article", ".history p", ".absent"].map((selector, index) => ({
-    kind: "unchanged", fieldKey: `record-${index}`, selector,
-  }));
-  const read = window => window.eval(`(${readChecks})(${JSON.stringify(checks)}, "fixture-salt")`);
-  const compare = (before, after) => checkEvidence(checks, before, after, []).map(check => check.passed);
-  const window = fixture();
-  const before = await read(window);
-  assert.deepEqual(checkBlockers(checks, before), []);
-  assert.doesNotMatch(JSON.stringify(before), /Private old content|Stable content|same/u);
-  assert.deepEqual(compare(before, await read(fixture())), [false, false, true, true]);
-
-  window.document.querySelector("textarea").value = "Separate draft";
-  assert.deepEqual(compare(before, await read(window)), [true, true, true, true]);
-
-  const history = window.document.querySelector(".history");
-  const [first, second] = history.querySelectorAll("article");
-  first.replaceWith(first.cloneNode(true));
-  assert.deepEqual(compare(before, await read(window)), [false, false, true, true]);
-  history.firstElementChild.replaceWith(first);
-  second.textContent = "New record";
-  assert.deepEqual(compare(before, await read(window)), [false, false, true, true]);
-  second.textContent = first.textContent;
-  assert.deepEqual(compare(before, await read(window)), [true, true, true, true]);
-
-  history.append(first.cloneNode(true));
-  assert.deepEqual(compare(before, await read(window)), [false, false, true, true]);
 });

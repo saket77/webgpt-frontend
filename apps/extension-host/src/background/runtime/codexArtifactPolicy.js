@@ -12,7 +12,8 @@ const readableMembers = new Set([
   "map", "filter", "find", "some", "every", "from", "isArray", "keys", "entries", "isFinite", "isInteger", "test", "split", "join",
   "state", "controls", "id", "selector", "role", "label", "ariaLabel", "type", "tag", "controlType",
   "visible", "enabled", "fieldKey", "currentValue", "fieldValues", "message",
-  "primitives", "fillElement", "clickElement", "domUtils", "isVisible", "isEnabled",
+  "primitives", "fillElement", "clickElement", "pressElement", "resolveElement", "domUtils", "isVisible", "isEnabled",
+  "workflow", "stageId", "data", "choice", "choices", "description",
   "ok", "code", "detail", "committed", "sent", "reason", "url", "document",
 ]);
 

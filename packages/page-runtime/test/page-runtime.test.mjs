@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 import {
   PAGE_RUNTIME_ADAPTER_IDS,
   PAGE_RUNTIME_ADAPTER_SCRIPT_FILES,
+  PAGE_RUNTIME_AGGREGATE_ADAPTER_SCRIPT_FILES,
   PAGE_RUNTIME_PRELUDE_SCRIPT_FILES,
   PAGE_RUNTIME_TAIL_SCRIPT_FILES,
   PAGE_RUNTIME_WEBMCP_SCRIPT_FILES,
@@ -26,6 +27,8 @@ import {
 import { PAGE_RUNTIME_SCRIPT_FILES } from "../src/manifest.js";
 import {
   PAGE_RUNTIME_ERROR_CODES,
+  PAGE_RUNTIME_IDENTITY_VERSION,
+  PAGE_RUNTIME_SCRIPT_FILES as SELECTIVE_SOURCE_FILES,
   readPageRuntime,
   resolvePageRuntimeScriptPath,
 } from "../src/node.js";
@@ -93,11 +96,11 @@ before(async () => {
   await buildPageRuntime();
 });
 
-test("layer declarations preserve the exact page-runtime aggregate shared by both hosts", () => {
+test("the Chrome and Browserbase aggregate and the full selective catalog retain their released compositions", async () => {
   assert.deepEqual(PAGE_RUNTIME_SCRIPT_FILES, [
     ...PAGE_RUNTIME_WEBMCP_SCRIPT_FILES,
     ...PAGE_RUNTIME_PRELUDE_SCRIPT_FILES,
-    ...Object.values(PAGE_RUNTIME_ADAPTER_SCRIPT_FILES),
+    ...Object.values(PAGE_RUNTIME_AGGREGATE_ADAPTER_SCRIPT_FILES),
     ...PAGE_RUNTIME_TAIL_SCRIPT_FILES,
   ]);
   assert.equal(PAGE_RUNTIME_SCRIPT_FILES.length, 30);
@@ -111,7 +114,14 @@ test("layer declarations preserve the exact page-runtime aggregate shared by bot
     "greenhouse.application",
     "investorgain.ipo_gmp_report",
     "eprocure.latest_active_tenders",
+    "whatsapp.web",
   ]);
+  assert.deepEqual(SELECTIVE_SOURCE_FILES, pageRuntimeScriptFilesFor(PAGE_RUNTIME_ADAPTER_IDS, { includeWebMcp: true }));
+  assert.equal(PAGE_RUNTIME_IDENTITY_VERSION, "1.0.0-rc.4");
+  assert.equal(digest((await sources(PAGE_RUNTIME_SCRIPT_FILES.slice(PAGE_RUNTIME_WEBMCP_SCRIPT_FILES.length)))
+    .join(LAYER_SOURCE_SEPARATOR)), "c8ab9664c8559f03410c1ab37fe12f5f1f152eb4fbceed482ac76afca8f2d7db");
+  const selective = await readPageRuntime({ adapterIds: PAGE_RUNTIME_ADAPTER_IDS });
+  assert.equal(selective.compositionHash, "86ec713587e850420cdeb1df24bb768ea35d2855acd61b0b343d6a89ee4b1560");
 });
 
 test("selection supports zero or many adapters in canonical order with optional WebMCP", () => {
@@ -382,6 +392,7 @@ test("package boundary exposes no legacy application-runtime API", async () => {
   );
   assert.deepEqual(Object.keys(packageMetadata.exports).sort(), [
     ".",
+    "./browser-session",
     "./catalog",
     "./layers",
     "./manifest",

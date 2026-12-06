@@ -1,6 +1,6 @@
 import { Box, Button, Group, Paper, ScrollArea, Stack, Text, Textarea } from "@mantine/core";
-import { useEffect, useRef, useState, type FormEvent } from "react";
-import type { AgentSession } from "../../controllers/useAgentRunController";
+import { Fragment, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import type { AgentSession, CodexActivity } from "../../controllers/useAgentRunController";
 import { CodexActivityLog } from "./CodexActivityLog";
 
 type CodexChatPanelProps = {
@@ -11,35 +11,84 @@ type CodexChatPanelProps = {
   canStop: boolean;
   canReset: boolean;
   onSend: (text: string, messageId: string) => Promise<boolean>;
-  onStop: () => void;
+  onStop: () => Promise<unknown>;
   onReset: () => void;
 };
+
+type ChatMessage = NonNullable<AgentSession["codexMessages"]>[number];
+const emptyMessages: ChatMessage[] = [];
+const emptyActivities: CodexActivity[] = [];
+
+function messageKey({ role, id }: Pick<ChatMessage, "role" | "id">) {
+  return `${role}:${id}`;
+}
+
+function groupActivity(messages: ChatMessage[], activities: CodexActivity[]) {
+  const byMessage = new Map(messages.map((message) => [messageKey(message), [] as CodexActivity[]]));
+  const legacy: CodexActivity[] = [];
+  const orphaned: CodexActivity[] = [];
+  for (const activity of activities) {
+    if (!activity.afterMessage) {
+      legacy.push(activity);
+      continue;
+    }
+    const group = byMessage.get(messageKey(activity.afterMessage)) ?? orphaned;
+    group.push(activity);
+  }
+  return { byMessage, legacy, orphaned };
+}
 
 export function CodexChatPanel({
   session, activeTabId, status, busyAction, canStop, canReset, onSend, onStop, onReset,
 }: CodexChatPanelProps) {
   const [draft, setDraft] = useState("");
+  const [stopPending, setStopPending] = useState(false);
   const pending = useRef<{ id: string; text: string } | null>(null);
   const inFlight = useRef(false);
   const viewport = useRef<HTMLDivElement | null>(null);
   const follow = useRef(true);
-  const messages = session.codexMessages || [];
+  const messages = session.codexMessages ?? emptyMessages;
+  const activities = session.codexActivity ?? emptyActivities;
+  const { byMessage, legacy, orphaned } = groupActivity(messages, activities);
+  const lastMessage = messages.at(-1);
+  const legacyBefore = lastMessage?.role === "assistant" ? lastMessage.id : null;
+  const stopping = stopPending || busyAction === "stop" || session.codexStatus === "stopping";
   const prompt = session.codexStatus === "awaiting_user" ? session.codexPrompt : null;
   const maxLength = prompt ? 2000 : 4000;
   const canReconnect = !session.codexBindingLost || activeTabId === session.attachedTabId;
   const readyForMessage = session.codexStatus === "idle" || session.codexStatus === "paused_read_only";
-  const isReady = canReconnect && !session.running && (readyForMessage || Boolean(prompt));
+  const isReady = canReconnect && !stopping && !session.running && (readyForMessage || Boolean(prompt));
   const canSend = isReady && !busyAction && draft.length <= maxLength && Boolean(draft.trim());
   const terminal = ["completed", "failed", "stopped"].includes(session.codexStatus || "");
-  const terminalDetail = terminal ? session.finalResult?.summary : undefined;
+  const terminalDetail = terminal ? session.finalResult?.summary || status : undefined;
+  const terminalErrorCode = session.codexStatus === "failed" ? session.finalResult?.errorCode : undefined;
   const pauseDetail = !terminal && (session.codexWritePaused || session.codexStatus === "paused_read_only")
     ? session.codexPauseMessage || "Codex can still read the tab while WebGPT checks the last action."
     : undefined;
+  const bindingDetail = !terminal && session.codexBindingLost
+    ? "Tab disconnected. Send a follow-up from the original tab to reconnect."
+    : undefined;
+  let progress = "";
+  if (stopping) progress = "Stopping…";
+  else if (session.codexStatus === "connecting") progress = status;
+  else if (session.running && !pauseDetail && (!lastMessage || !byMessage.get(messageKey(lastMessage))?.length)) {
+    progress = status;
+  }
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const element = viewport.current;
     if (element && follow.current) element.scrollTop = element.scrollHeight;
-  }, [messages.length, prompt?.id, terminalDetail, pauseDetail]);
+  }, [messages, activities, prompt?.id, terminalDetail, terminalErrorCode, pauseDetail, bindingDetail, progress]);
+
+  async function handleStop() {
+    if (!canStop || stopping) return;
+    setStopPending(true);
+    try {
+      await onStop();
+    } finally {
+      setStopPending(false);
+    }
+  }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -63,17 +112,12 @@ export function CodexChatPanel({
   return (
     <Paper className="chat-surface" withBorder>
       <Stack className="chat-layout" gap={0}>
-        <Group className="chat-toolbar" justify="space-between" wrap="nowrap">
-          <Text size="sm" fw={700} c="dimmed" role="status">{status}</Text>
+        <Group className="codex-chat-toolbar" justify="flex-end" wrap="nowrap">
           <Button variant="subtle" size="compact-sm" disabled={!canReset}
             loading={busyAction === "reset"} onClick={onReset}>
             New chat
           </Button>
         </Group>
-
-        {session.codexActivity?.length ? (
-          <CodexActivityLog activities={session.codexActivity} terminal={terminal} />
-        ) : null}
 
         <ScrollArea
           className="chat-scroll"
@@ -85,33 +129,34 @@ export function CodexChatPanel({
           }}
         >
           <Stack className="codex-transcript" gap="sm" p="md" role="log" aria-label="Codex chat">
+            <CodexActivityLog activities={orphaned} terminal={terminal} earlier />
             {messages.map(({ id, role, text }) => (
-              <Paper
-                key={`${role}:${id}`}
-                component="article"
-                aria-label={role === "user" ? "You" : "Codex"}
-                className={role === "user" ? "user-message" : "confirmation-panel"}
-              >
-                <Text className="activity-event-body">{text}</Text>
-              </Paper>
+              <Fragment key={messageKey({ id, role })}>
+                {role === "assistant" && id === legacyBefore && (
+                  <CodexActivityLog activities={legacy} terminal={terminal} earlier />
+                )}
+                <Paper component="article" aria-label={role === "user" ? "You" : "Codex"}
+                  className={role === "user" ? "user-message" : "confirmation-panel"}>
+                  <Text className="activity-event-body">{text}</Text>
+                </Paper>
+                <CodexActivityLog activities={byMessage.get(messageKey({ id, role })) ?? emptyActivities} terminal={terminal} />
+              </Fragment>
             ))}
+            {legacyBefore === null && <CodexActivityLog activities={legacy} terminal={terminal} earlier />}
             {prompt && !messages.some((message) => message.id === prompt.id || (
               message.role === "assistant" && message.text === prompt.message
             )) && (
               <Paper className="confirmation-panel"><Text className="activity-event-body">{prompt.message}</Text></Paper>
             )}
-            {terminalDetail && terminalDetail !== status && terminalDetail !== `${status}.` && (
-              <Text size="sm" c="dimmed">{terminalDetail}</Text>
+            {terminalDetail && terminalDetail !== lastMessage?.text && (
+              <Text className="codex-transcript-status">{terminalDetail}</Text>
             )}
-            {pauseDetail && pauseDetail !== status && (
-              <Text size="sm" c="dimmed">{pauseDetail}</Text>
+            {terminalErrorCode && (
+              <Text component="code" className="codex-transcript-status" aria-label="Codex error code">{terminalErrorCode}</Text>
             )}
-            {session.codexTimeline && (
-              <details className="codex-timeline">
-                <summary>Run timeline</summary>
-                <Text size="xs" className="activity-event-body">{session.codexTimeline}</Text>
-              </details>
-            )}
+            {pauseDetail && <Text className="codex-transcript-status">{pauseDetail}</Text>}
+            {bindingDetail && <Text className="codex-transcript-status">{bindingDetail}</Text>}
+            {progress && <Text className="codex-transcript-status">{progress}</Text>}
           </Stack>
         </ScrollArea>
 
@@ -133,12 +178,14 @@ export function CodexChatPanel({
               if (canSend) event.currentTarget.form?.requestSubmit();
             }}
           />
-          <Group justify="space-between" mt={10} wrap="nowrap">
-            <Button type="button" color="red" variant="light" radius="xl" disabled={!canStop}
-              loading={busyAction === "stop"} onClick={onStop}>
-              Stop
-            </Button>
-            <Button type="submit" radius="xl" disabled={!canSend} loading={busyAction === "codexSend"}>
+          <Group mt={10} wrap="nowrap">
+            {(canStop || stopping) && (
+              <Button type="button" color="red" variant="light" radius="xl" disabled={stopping}
+                loading={stopping} onClick={() => void handleStop()}>
+                Stop
+              </Button>
+            )}
+            <Button type="submit" radius="xl" ml="auto" disabled={!canSend} loading={busyAction === "codexSend"}>
               Send
             </Button>
           </Group>

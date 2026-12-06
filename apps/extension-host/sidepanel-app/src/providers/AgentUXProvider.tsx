@@ -99,6 +99,7 @@ type AgentUXContextValue = {
   stopAgentRun: (
     tabId?: number | null,
     options?: {
+      runId?: string;
       pendingStatus?: string;
       successStatus?: string;
     },
@@ -264,6 +265,7 @@ export function AgentUXProvider({ children }: { children: ReactNode }) {
     async (
       tabId?: number | null,
       options: {
+        runId?: string;
         pendingStatus?: string;
         successStatus?: string;
       } = {},
@@ -272,7 +274,7 @@ export function AgentUXProvider({ children }: { children: ReactNode }) {
         "stop",
         async () => {
           const resolvedTabId = await resolveTabId(tabId);
-          const response = await stopRun(resolvedTabId);
+          const response = await stopRun(resolvedTabId, options.runId);
 
           if (!response?.ok) {
             throw new Error(response?.error || "Failed to request stop.");

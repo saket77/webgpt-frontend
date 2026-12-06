@@ -6,8 +6,10 @@ import { createRequire } from "node:module";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { PAGE_RUNTIME_IDENTITY_VERSION } from "../packages/page-runtime/src/catalog.js";
+import { PAGE_RUNTIME_SCRIPT_FILES } from "../packages/page-runtime/src/manifest.js";
 import {
-  PAGE_RUNTIME_ADAPTER_SCRIPT_FILES,
+  PAGE_RUNTIME_AGGREGATE_ADAPTER_SCRIPT_FILES,
   PAGE_RUNTIME_PRELUDE_SCRIPT_FILES,
   PAGE_RUNTIME_TAIL_SCRIPT_FILES,
 } from "../packages/page-runtime/src/layers.js";
@@ -16,6 +18,8 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."
 const extensionRoot = path.join(repoRoot, "apps", "extension-host");
 const distDir = path.join(extensionRoot, "dist-extension");
 const resolveExtensionModule = createRequire(path.join(extensionRoot, "package.json"));
+const browserSessionModules = ["browser-session.js", "reviewed-tool.js", "reviewed-tool-page.js", "workflow-frame-driver.js"];
+const browserSessionSpecifier = "@webgpt-mundhada/page-runtime/browser-session";
 const localBenchModule = "background/settings/localBenchConfig.js";
 
 function run(command, args, options = {}) {
@@ -103,10 +107,22 @@ async function main() {
     path.join(repoRoot, "packages", "page-runtime", "src", "layers.js"),
     path.join(distDir, "background", "page-runtime", "layers.js"),
   );
-  copyFiltered(
-    path.join(repoRoot, "packages", "page-runtime", "src", "content-scripts"),
-    path.join(distDir, "content-scripts"),
-  );
+  for (const file of browserSessionModules) {
+    copyFile(
+      path.join(repoRoot, "packages", "page-runtime", "src", file),
+      path.join(distDir, "background", "page-runtime", file),
+    );
+  }
+  const runtimeDir = "background/runtime";
+  for (const file of fs.readdirSync(path.join(distDir, runtimeDir)).filter(file => file.endsWith(".js"))) {
+    const relative = path.join(runtimeDir, file);
+    if (fs.readFileSync(path.join(distDir, relative), "utf8").includes(browserSessionSpecifier)) {
+      rewriteDistImport(relative, [[browserSessionSpecifier, "../page-runtime/browser-session.js"]]);
+    }
+  }
+  for (const file of PAGE_RUNTIME_SCRIPT_FILES) {
+    copyFile(path.join(repoRoot, "packages", "page-runtime", "src", file), path.join(distDir, file));
+  }
   copyFiltered(
     path.join(extensionRoot, "src", "content-scripts"),
     path.join(distDir, "content-scripts"),
@@ -124,13 +140,14 @@ async function main() {
   ));
   const runtimeDigest = createHash("sha256").update([
     ...PAGE_RUNTIME_PRELUDE_SCRIPT_FILES,
-    ...Object.values(PAGE_RUNTIME_ADAPTER_SCRIPT_FILES),
+    ...Object.values(PAGE_RUNTIME_AGGREGATE_ADAPTER_SCRIPT_FILES),
     ...PAGE_RUNTIME_TAIL_SCRIPT_FILES,
   ].map(file => fs.readFileSync(path.join(distDir, file), "utf8")).join("\n;\n")).digest("hex");
   rewriteDistImport("background/runtime/contentScriptFiles.js", [
     ["@webgpt-mundhada/page-runtime/layers", "../page-runtime/layers.js"],
     ["@webgpt-mundhada/page-runtime", "../page-runtime/manifest.js"],
     ['export const PAGE_RUNTIME_VERSION = "";', `export const PAGE_RUNTIME_VERSION = ${JSON.stringify(pageRuntime.version)};`],
+    ['export const PAGE_RUNTIME_IDENTITY_VERSION = "";', `export const PAGE_RUNTIME_IDENTITY_VERSION = ${JSON.stringify(PAGE_RUNTIME_IDENTITY_VERSION)};`],
     ['export const PAGE_RUNTIME_DIGEST = "";', `export const PAGE_RUNTIME_DIGEST = ${JSON.stringify(runtimeDigest)};`],
   ]);
   rewriteDistImport("background/runtime/codexPageRuntime.js", [
@@ -151,6 +168,7 @@ async function main() {
     "background/planner-http-adapter/index.js",
     "background/page-runtime/manifest.js",
     "background/page-runtime/layers.js",
+    ...browserSessionModules.map(file => "background/page-runtime/" + file),
     "background/runtime/contentScriptFiles.js",
     "content-scripts/agent.js",
     "content-scripts/extractState.js",

@@ -1,7 +1,6 @@
 /* eslint-disable react-hooks/set-state-in-effect */
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { sendToWorker } from "./useSavedArtifacts";
-import { readClassicPlannerPreference, writeClassicPlannerPreference } from "./useAgentActions";
 
 type BackendConfiguration = {
   baseUrl: string;
@@ -20,7 +19,7 @@ type BackendConfigurationResponse = {
   config?: BackendConfiguration;
 };
 
-type LoadingAction = "refresh" | "save" | "reset" | "localhost" | "saveMint" | "removeMint" | "planner" | null;
+type LoadingAction = "refresh" | "save" | "reset" | "localhost" | "saveMint" | "removeMint" | null;
 
 function getErrorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
@@ -51,7 +50,6 @@ export function useBackendConfiguration() {
   const [draftBaseUrl, setDraftBaseUrl] = useState("");
   const [draftMintToken, setDraftMintToken] = useState("");
   const [error, setError] = useState("");
-  const [preferClassic, setPreferClassic] = useState(false);
   const [loadingAction, setLoadingAction] = useState<LoadingAction>(null);
 
   const applyConfig = useCallback((nextConfig: BackendConfiguration) => {
@@ -73,12 +71,8 @@ export function useBackendConfiguration() {
     try {
       setLoadingAction("refresh");
 
-      const [nextConfig, storedPreference] = await Promise.all([
-        readBackendConfiguration(),
-        readClassicPlannerPreference(),
-      ]);
+      const nextConfig = await readBackendConfiguration();
       applyConfig(nextConfig);
-      setPreferClassic(storedPreference);
       return nextConfig;
     } catch (nextError) {
       setError(getErrorMessage(nextError));
@@ -87,19 +81,6 @@ export function useBackendConfiguration() {
       setLoadingAction(null);
     }
   }, [applyConfig]);
-
-  const updatePlannerPreference = useCallback(async (value: boolean) => {
-    setLoadingAction("planner");
-    setError("");
-    try {
-      await writeClassicPlannerPreference(value);
-      setPreferClassic(value);
-    } catch (nextError) {
-      setError(getErrorMessage(nextError));
-    } finally {
-      setLoadingAction(null);
-    }
-  }, []);
 
   const saveConfig = useCallback(async (baseUrl = draftBaseUrl) => {
     try {
@@ -210,8 +191,6 @@ export function useBackendConfiguration() {
     hasOverride,
     hasUnsavedChanges,
     supportsLocalMint: supportsLocalMint(config?.baseUrl),
-    preferClassic,
-    updatePlannerPreference,
     refreshConfig,
     saveConfig,
     useLocalhostConfig,

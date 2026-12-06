@@ -138,40 +138,84 @@ body {
   border-radius: 18px 8px 18px 18px;
 }
 
-.codex-activity-log {
+.codex-chat-toolbar {
   flex: 0 0 auto;
-  padding: 0 18px;
-  border-bottom: 1px solid #eeeae4;
+  padding: 6px 12px 0;
   background: #fffefd;
-  color: #19171d;
+}
+
+.codex-transcript-status {
+  color: #595563;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.codex-activity-log {
+  min-width: 0;
+  color: #595563;
 }
 
 .codex-activity-summary {
-  padding: 8px 0 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 2px;
+  border-radius: 4px;
+  list-style: none;
   cursor: pointer;
   font-size: 13px;
 }
 
-.codex-activity-heading {
-  font-weight: 700;
+.codex-activity-summary::-webkit-details-marker {
+  display: none;
 }
 
-.codex-activity-current {
-  display: block;
-  margin-top: 5px;
+.codex-activity-summary::before {
+  content: "";
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  margin-inline: 2px;
+  border-right: 1px solid currentColor;
+  border-bottom: 1px solid currentColor;
+  transform: rotate(-45deg);
+}
+
+.codex-activity-log[open] > .codex-activity-summary::before {
+  transform: rotate(45deg);
+}
+
+.codex-activity-summary:hover {
+  background: #eeeae4;
+}
+
+.codex-activity-summary-label {
+  display: -webkit-box;
+  min-width: 0;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  font-weight: 600;
+}
+
+.codex-activity-summary .codex-activity-phase {
+  flex: 0 0 auto;
+  font-size: 11px;
 }
 
 .codex-activity-list {
-  max-height: min(28vh, 220px);
-  margin: 0;
-  padding: 0 8px 8px 0;
-  overflow-y: auto;
-  overscroll-behavior: contain;
+  margin: 2px 0 2px 5px;
+  padding: 0 0 0 12px;
+  border-left: 1px solid #ded9d4;
   list-style: none;
 }
 
 .codex-activity-row {
-  padding: 8px 0;
+  padding: 6px 0;
+}
+
+.codex-activity-row + .codex-activity-row {
   border-top: 1px solid #eeeae4;
 }
 
@@ -192,16 +236,12 @@ body {
   font-weight: 600;
 }
 
-.codex-activity-entry[data-phase="started"] .codex-activity-phase {
+.codex-activity-log [data-phase="started"] .codex-activity-phase {
   color: #6230bd;
 }
 
-.codex-activity-entry[data-phase="failed"] .codex-activity-phase {
+.codex-activity-log [data-phase="failed"] .codex-activity-phase {
   color: #b61d3c;
-}
-
-.codex-activity-entry[data-phase="completed"] .codex-activity-phase {
-  color: #047857;
 }
 
 .codex-activity-label {
@@ -212,24 +252,6 @@ body {
 .codex-activity-detail {
   color: #595563;
   font-size: 12px;
-}
-
-.codex-activity-current :is(.codex-activity-label, .codex-activity-detail) {
-  display: -webkit-box;
-  overflow: hidden;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-}
-
-.codex-timeline {
-  color: #595563;
-  overflow-wrap: anywhere;
-}
-
-.codex-timeline summary {
-  cursor: pointer;
-  font-size: 13px;
-  font-weight: 600;
 }
 
 .empty-state {

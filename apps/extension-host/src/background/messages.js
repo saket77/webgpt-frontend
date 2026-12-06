@@ -1,3 +1,4 @@
+import { canStartCodexBrowserChat } from "./browserChatEligibility.js";
 import { ensureHydrated } from "./state/sessionStore.js";
 import {
   getBackendConfiguration,
@@ -24,13 +25,13 @@ import {
 } from "./settings/myInfoConfig.js";
 import {
   codexBrowserSocketUrl,
+  interruptCodexTurn,
   isCodexBrowserRun,
   isHostedCodexBackend,
   resetCodexBrowserRun,
   restoreCodexBrowserSession,
   sendCodexChat,
   startCodexBrowserRun,
-  stopCodexBrowserRun,
 } from "./runtime/codexBrowser.js";
 import {
   resetSession,
@@ -75,17 +76,14 @@ async function getCodexBackendForStart(message) {
   if (message.plannerClient !== undefined && !["codex", "classic"].includes(message.plannerClient)) {
     throw new Error("Unknown WebGPT planner client.");
   }
-  if (message.plannerClient === "classic") return null;
-  const requireCodex = message.plannerClient === "codex";
-  if (message.isTemplate || message.artifactFileName || Object.keys(message.inputValues || {}).length > 0 ||
-      message.attachments?.length || message.profileAttachments?.length) {
-    if (requireCodex) throw new Error("Codex requires a text goal without saved inputs or attachments.");
-    return null;
-  }
   const baseUrl = await resolveBackendBaseUrl();
   const surface = message.surface || (await detectSurfaceForTab(message.tabId))?.surface;
-  if (codexBrowserSocketUrl(baseUrl) && surface === "browser_dom") return baseUrl;
-  if (requireCodex) throw new Error("Codex requires a supported WebGPT backend and a browser tab.");
+  if (canStartCodexBrowserChat({
+    ...message, surface, codexBrowserAvailable: Boolean(codexBrowserSocketUrl(baseUrl)),
+  })) return baseUrl;
+  if (message.plannerClient === "codex") {
+    throw new Error("Codex requires a supported backend and a browser chat without saved inputs or attachments.");
+  }
   return null;
 }
 
@@ -118,7 +116,7 @@ export function registerMessageHandlers() {
       if (message?.type === "WEBGPT_STOP_AGENT") {
         if (await isCodexBrowserRun(message.tabId)) {
           if (!isSidePanel(sender)) throw new Error("Open the WebGPT side panel to stop this run.");
-          sendResponse(await stopCodexBrowserRun(message.tabId));
+          sendResponse(await interruptCodexTurn(message.tabId, message.runId));
           return;
         }
         const result = await requestStop(message.tabId);

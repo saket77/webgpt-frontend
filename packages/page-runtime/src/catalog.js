@@ -3,9 +3,15 @@ import { PAGE_RUNTIME_ADAPTER_SCRIPT_FILES } from "./layers.js";
 export const PAGE_RUNTIME_SCHEMA_VERSION = 1;
 export const PAGE_RUNTIME_ABI = "webgpt-page-runtime-iife-v1";
 export const PAGE_RUNTIME_PACKAGE_NAME = "@webgpt-mundhada/page-runtime";
-export const PAGE_RUNTIME_RELEASE_VERSION = "1.0.0-rc.4";
+export const PAGE_RUNTIME_RELEASE_VERSION = "1.0.0-rc.5";
+// The injected browser layers are unchanged by the browser-session package release.
+export const PAGE_RUNTIME_IDENTITY_VERSION = "1.0.0-rc.4";
 
 const ADAPTER_CANDIDATE_HINTS = {
+  "whatsapp.web": {
+    priority: 60,
+    matchHints: { protocols: ["https:"], hostnames: ["web.whatsapp.com"], pathnamePatterns: ["^/$"] },
+  },
   "canvas.quiz": {
     priority: 100,
     matchHints: {

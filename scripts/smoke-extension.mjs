@@ -33,6 +33,7 @@ const requiredDistEntries = [
   "background/planner-http-adapter/index.js",
   "background/page-runtime/manifest.js",
   "background/page-runtime/layers.js",
+  "background/page-runtime/browser-session.js",
   "background/runtime/contentScriptFiles.js",
   "content-scripts/connectorTools.js",
   "content-scripts/extractState.js",
@@ -74,7 +75,7 @@ assert(
 
 const distJsFiles = walk(distDir).filter((file) => file.endsWith(".js"));
 const unresolvedWorkspaceImport = distJsFiles.find((file) =>
-  /from\s+["']@webgpt\//.test(fs.readFileSync(file, "utf8")) ||
+  /from\s+["']@(?:webgpt|webgpt-mundhada)\//.test(fs.readFileSync(file, "utf8")) ||
   /from\s+["'].*packages\//.test(fs.readFileSync(file, "utf8")),
 );
 assert(

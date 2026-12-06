@@ -5,12 +5,8 @@ import { pathToFileURL } from "node:url";
 import { repoRoot } from "./paths.js";
 
 const defaultExtensionDir = join(repoRoot, "apps", "extension-host", "dist-extension");
-const hostMethods = new Set([
-  "observe", "capture_screenshot", "check_candidate_source", "load_adapter", "unload_adapter",
-  "verify_candidate", "run_actions",
-]);
+const hostMethods = new Set(["observe", "capture_screenshot", "run_actions"]);
 const readActions = new Set(["wait", "extract"]);
-const witnessedMethods = new Set(["run_actions", "verify_candidate"]);
 const interruptionMessages = {
   BROWSERBASE_DOCUMENT_CHANGED: "The selected Browserbase document changed. Start a new chat on the current page.",
   BROWSERBASE_DOCUMENT_UNAVAILABLE: "The selected Browserbase document is no longer available.",
@@ -21,13 +17,15 @@ export async function loadCodexPageRuntime({ extensionDir = defaultExtensionDir 
   let manifest;
   let runtime;
   let digest;
+  let runtimeVersion;
   const assets = new Map();
   const builtModule = file => import(pathToFileURL(join(extensionDir, "background", "runtime", file)).href);
   try {
     manifest = await builtModule("contentScriptFiles.js");
+    runtimeVersion = manifest.PAGE_RUNTIME_IDENTITY_VERSION ?? manifest.PAGE_RUNTIME_VERSION;
     const files = [
       ...manifest.PAGE_RUNTIME_PRELUDE_SCRIPT_FILES,
-      ...Object.values(manifest.PAGE_RUNTIME_ADAPTER_SCRIPT_FILES),
+      ...Object.values(manifest.PAGE_RUNTIME_AGGREGATE_ADAPTER_SCRIPT_FILES ?? manifest.PAGE_RUNTIME_ADAPTER_SCRIPT_FILES),
       ...manifest.PAGE_RUNTIME_TAIL_SCRIPT_FILES,
     ];
     const sources = await Promise.all(files.map(file => readFile(join(extensionDir, file), "utf8")));
@@ -38,19 +36,18 @@ export async function loadCodexPageRuntime({ extensionDir = defaultExtensionDir 
     throw new Error("The built Chrome verifier is unavailable. Run npm run build.");
   }
 
-  const { runtimeIdentity, createCodexPageRuntime, codexHostTransportVersion, resolveAndMountAdapters } = runtime;
+  const { runtimeIdentity, createCodexPageRuntime, codexHostTransportVersion } = runtime;
   if (codexHostTransportVersion !== 1) {
     throw new Error("The built Chrome verifier lacks the supported host transport. Run npm run build.");
   }
-  if (typeof createCodexPageRuntime !== "function" || !manifest.PAGE_RUNTIME_VERSION ||
+  if (typeof createCodexPageRuntime !== "function" || !runtimeVersion ||
       manifest.PAGE_RUNTIME_DIGEST !== digest || runtimeIdentity?.runtimeDigest !== digest ||
-      runtimeIdentity?.runtimeVersion !== manifest.PAGE_RUNTIME_VERSION ||
+      runtimeIdentity?.runtimeVersion !== runtimeVersion ||
       runtimeIdentity?.runtimeAbi !== "webgpt-page-runtime-iife-v1") {
     throw new Error("The built Chrome verifier runtime digest or identity does not match. Rebuild the extension.");
   }
   return {
     createCodexPageRuntime,
-    resolveAndMountAdapters,
     runtimeIdentity,
     readAsset(file) {
       if (!assets.has(file)) throw new Error("The requested page runtime asset was not verified.");
@@ -67,21 +64,6 @@ function pageUrl(value) {
 
 function interruption(code) {
   return Object.assign(new Error(interruptionMessages[code]), { code });
-}
-
-function isReadOnly(candidate) {
-  return Array.isArray(candidate?.allowedEffects) && candidate.allowedEffects.length === 1 && candidate.allowedEffects[0] === "read" &&
-    !candidate.navigationTransitions?.length && !candidate.candidateNavigationTransitions?.length;
-}
-
-function uncertainReceipt(result, code) {
-  return {
-    ...result,
-    ...(result.verification && { verification: { ...result.verification, passed: false, status: "uncertain", uncertain: true,
-      reason: result.verification.uncertain && result.verification.reason || code } }),
-    ...(result.execution && { execution: { ...result.execution, ok: false, uncertain: true,
-      code: result.execution.uncertain && result.execution.code || code } }),
-  };
 }
 
 export async function bindBrowserbaseCodexHost({ browser, url, runtime, signal, goal, tabId = 0 }) {
@@ -110,7 +92,6 @@ export async function bindBrowserbaseCodexHost({ browser, url, runtime, signal, 
   let changed = false;
   let ending;
   let closing;
-  let tools = new Set();
   function onFrame({ frame }) {
     if (!frame.parentId) changed = true;
   }
@@ -170,10 +151,8 @@ export async function bindBrowserbaseCodexHost({ browser, url, runtime, signal, 
       if (ending) throw ending;
       signal?.throwIfAborted();
       if (!hostMethods.has(method) || params.navigation || params.verification === true ||
-          (method === "load_adapter" && !isReadOnly(params.candidate)) ||
-          (method === "verify_candidate" && !isReadOnly(params.scope)) ||
           (method === "run_actions" && (!Array.isArray(params.actions) || params.actions.some(action =>
-            !action || (!readActions.has(action.type) && !tools.has(action.type)))))) {
+            !action || !readActions.has(action.type))))) {
         throw new Error("This Browserbase chat supports read-only tools on its selected document.");
       }
 
@@ -184,21 +163,21 @@ export async function bindBrowserbaseCodexHost({ browser, url, runtime, signal, 
         dispatched = true;
         result = await verifier.handle(method, params);
         await requireDocument();
-        if (result.verification?.uncertain || result.execution?.uncertain || result.postObservationUnavailable ||
-            result.verification?.status === "uncertain" || result.execution?.executionStatus === "uncertain") {
+        if (result.execution?.uncertain || result.execution?.executionStatus === "uncertain") {
           throw interruption("BROWSERBASE_VERIFICATION_UNCERTAIN");
         }
       } catch (error) {
         if (!Object.hasOwn(interruptionMessages, error?.code)) throw error;
         ending = error;
-        if (dispatched && witnessedMethods.has(method)) {
+        if (dispatched && method === "run_actions") {
           error.uncertain = true;
-          if (result?.verification || result?.execution) return uncertainReceipt(result, error.code);
+          if (result?.execution) {
+            return { ...result, execution: { ...result.execution, ok: false, uncertain: true,
+              code: result.execution.uncertain && result.execution.code || error.code } };
+          }
         }
         throw error;
       }
-      if (result.mountedTools) tools = new Set(result.mountedTools.map(tool => tool.name));
-      if (method === "unload_adapter") tools.delete(params.toolName);
       return result;
     }
 

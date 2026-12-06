@@ -2,17 +2,6 @@
 import { useCallback } from "react";
 declare const chrome: any;
 
-const CLASSIC_PLANNER_KEY = "webgpt_prefer_classic_planner";
-
-export async function readClassicPlannerPreference(): Promise<boolean> {
-  const stored = await chrome.storage.local.get(CLASSIC_PLANNER_KEY);
-  return stored?.[CLASSIC_PLANNER_KEY] === true;
-}
-
-export async function writeClassicPlannerPreference(value: boolean) {
-  await chrome.storage.local.set({ [CLASSIC_PLANNER_KEY]: value });
-}
-
 export type ProfileAttachmentRole = "resume" | "cover_letter";
 
 export type AttachmentPayload = {
@@ -37,7 +26,7 @@ export type StartAgentRequest = {
   surface?: string;
   attachments?: AttachmentPayload[];
   profileAttachments?: ProfileAttachmentPayload[];
-  plannerClient?: "classic";
+  plannerClient?: "classic" | "codex";
 };
 
 export type AdapterMintOutcome = {
@@ -120,10 +109,11 @@ export function useAgentActions() {
     [],
   );
 
-  const stopRun = useCallback(async (tabId: number) => {
+  const stopRun = useCallback(async (tabId: number, runId?: string) => {
     return sendToWorker<AgentStopResponse>({
       type: "WEBGPT_STOP_AGENT",
       tabId,
+      ...(runId && { runId }),
     });
   }, []);
 

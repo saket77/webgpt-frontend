@@ -295,7 +295,11 @@ Continuing the in-page batch does not convert a failed connector into success. T
 
 Connector replay is connector-native: a saved replay action calls the same registered executor after the content script re-extracts current state. If the connector tool is unavailable on the replay page, replay should fail clearly rather than silently degrade to unrelated DOM clicks.
 
-Connector actions must not cross a document navigation boundary. If a connector action can trigger navigation, mark it with connector metadata and make it the final action in its batch; any post-navigation work must happen after the normal navigation wait and fresh state extraction.
+Each page handler invocation ends at its document boundary. For a single-stage connector that triggers navigation, mark it with connector metadata and make it the final action in its batch. An adapter with a reviewed workflow can declare several stages under one public tool name. The host checks the authorized landing, binds the new document, and invokes the next stage.
+
+Each reviewed stage declares its entry path, effect, frame scope, and checks. In a staged handler, `ctx.workflow.stageId` selects the current stage. The handler receives the original action input, bounded data from earlier stages in `ctx.workflow.data`, and any approved selection in `ctx.workflow.choice`. Use the scoped primitives for the current stage. A declared read stage can return `{ok: true, choices}` with a unique `id` and display `label` for each choice, plus an optional `description` or same-origin `url`. The host retains that checkpoint and validates the selection on resume.
+
+A stage that stops before an effect can leave a recovery checkpoint. After the browser or user clears the blocker, a call with the continuation ID can rerun that stage's live checks. The host reads back an uncertain write before it allows another effect.
 
 ## Recommended State Additions
 

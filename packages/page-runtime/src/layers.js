@@ -12,9 +12,8 @@ export const PAGE_RUNTIME_PRELUDE_SCRIPT_FILES = Object.freeze([
   "content-scripts/adapters/registry.js",
 ]);
 
-// This insertion order is both the packaged adapter catalog and the order used
-// by the existing extension and Browserbase aggregate runtime.
-export const PAGE_RUNTIME_ADAPTER_SCRIPT_FILES = Object.freeze({
+// Keep the existing extension and Browserbase aggregate composition stable.
+export const PAGE_RUNTIME_AGGREGATE_ADAPTER_SCRIPT_FILES = Object.freeze({
   "canvas.quiz": "content-scripts/adapters/canvasQuiz.js",
   "yelp.local": "content-scripts/adapters/yelp.js",
   "ncm_movie_calendar.local": "content-scripts/adapters/ncmMovieCalendar.js",
@@ -24,6 +23,11 @@ export const PAGE_RUNTIME_ADAPTER_SCRIPT_FILES = Object.freeze({
   "greenhouse.application": "content-scripts/adapters/greenhouse.js",
   "investorgain.ipo_gmp_report": "content-scripts/adapters/investorGainIpo.js",
   "eprocure.latest_active_tenders": "content-scripts/adapters/eprocure.js",
+});
+
+export const PAGE_RUNTIME_ADAPTER_SCRIPT_FILES = Object.freeze({
+  ...PAGE_RUNTIME_AGGREGATE_ADAPTER_SCRIPT_FILES,
+  "whatsapp.web": "content-scripts/adapters/whatsapp.js",
 });
 
 export const PAGE_RUNTIME_ADAPTER_IDS = Object.freeze(

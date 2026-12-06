@@ -20,10 +20,7 @@ function projectionConfig(backend, credential) {
       url.username || url.password || url.search || url.hash) {
     throw new Error("Use an HTTPS planner backend or a local HTTP planner backend on loopback.");
   }
-  return {
-    projectionEndpoint: { url: new URL("/planner-context/prepare", url).href, credential },
-    registryUrl: loopback ? new URL("/adapter-registry/resolve", url).href : undefined,
-  };
+  return { url: new URL("/planner-context/prepare", url).href, credential };
 }
 
 function loadLocalRunner(plannerRoot) {
@@ -40,15 +37,6 @@ function loadLocalRunner(plannerRoot) {
     throw new Error("The configured planner checkout does not provide a compatible Codex runner.");
   }
   return runner;
-}
-
-export async function prepareBrowserbaseAdapters({ registryUrl, registryId, credential, runtime, bound, signal }) {
-  if (!registryUrl) return;
-  return runtime.resolveAndMountAdapters({
-    registryUrl, registryId, credential, hostKind: "browserbase", binding: bound.binding,
-    runtimeIdentity: runtime.runtimeIdentity, signal,
-    mount: candidate => bound.host("load_adapter", { candidate, mountOnly: true }),
-  });
 }
 
 function terminalText(value) {
@@ -181,16 +169,10 @@ export async function runBrowserbaseCodex({
   if (endpoint?.protocol !== "wss:") {
     throw new Error("Set BROWSERBASE_CONNECT_URL to the existing Browserbase secure WebSocket endpoint.");
   }
-  const { projectionEndpoint, registryUrl } = projectionConfig(backend, process.env.PLANNER_CONTEXT_API_TOKEN);
+  const projectionEndpoint = projectionConfig(backend, process.env.PLANNER_CONTEXT_API_TOKEN);
   const artifactsRoot = path.resolve(logsDir || defaultLogsDir, "browserbase-codex");
-  const { openCodexConversation, BROWSERBASE_PROFILE_ID, registryRootKey, resolveCodexArtifactsRoot } = loadLocalRunner(plannerRoot);
+  const { openCodexConversation, BROWSERBASE_PROFILE_ID } = loadLocalRunner(plannerRoot);
   const runtime = await loadCodexPageRuntime({ extensionDir });
-  if (registryUrl && (typeof resolveCodexArtifactsRoot !== "function" || typeof registryRootKey !== "function" ||
-      typeof runtime.resolveAndMountAdapters !== "function" || !BROWSERBASE_PROFILE_ID)) {
-    throw new Error("Use a planner checkout and built extension that support adapter startup.");
-  }
-  const registryRoot = registryUrl ? resolveCodexArtifactsRoot() : artifactsRoot;
-  const registryId = registryUrl ? registryRootKey(registryRoot) : undefined;
   signal?.throwIfAborted();
 
   let browser;
@@ -204,18 +186,13 @@ export async function runBrowserbaseCodex({
     await runCodexTerminal({ goal, signal, async openChat({ goal: initialGoal, signal: chatSignal, emit }) {
       const bound = await bindBrowserbaseCodexHost({ browser, url, runtime, goal: initialGoal, signal: chatSignal });
       try {
-        const preparedAdapters = await prepareBrowserbaseAdapters({
-          registryUrl, registryId, credential: projectionEndpoint.credential, bound, runtime, signal: chatSignal,
-        });
         const conversation = openCodexConversation({
           hostKind: "browserbase",
           runId: `codex_${randomBytes(12).toString("hex")}`,
           original: { ...bound.binding, goal: initialGoal },
           boundRuntimeIdentity: runtime.runtimeIdentity,
-          preparedAdapters,
           profileId: BROWSERBASE_PROFILE_ID || "browserbase-local",
           artifactsRoot,
-          registryRoot,
           signal: chatSignal,
           host: bound.host,
           emit,

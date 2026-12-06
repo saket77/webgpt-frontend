@@ -1,6 +1,6 @@
 {
   "name": "@webgpt-mundhada/page-runtime",
-  "version": "1.0.0-rc.4",
+  "version": "1.0.0-rc.5",
   "description": "Integrity-checked, adapter-selective WebGPT page extraction and execution runtime",
   "type": "module",
   "license": "MIT",
@@ -12,6 +12,7 @@
   "main": "src/manifest.js",
   "exports": {
     ".": "./src/manifest.js",
+    "./browser-session": "./src/browser-session.js",
     "./catalog": "./src/catalog.js",
     "./layers": "./src/layers.js",
     "./node": "./src/node.js",

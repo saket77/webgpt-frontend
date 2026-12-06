@@ -2,6 +2,7 @@
 /* eslint-disable react-hooks/set-state-in-effect */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { canStartCodexBrowserChat } from "../../../src/background/browserChatEligibility.js";
 import {
   type RunLaunchRequest,
   useAgentLaunchRequest,
@@ -9,7 +10,6 @@ import {
 import {
   adapterMintStatusText,
   isCodexBrowserConfigured,
-  readClassicPlannerPreference,
   type AdapterMintOutcome,
   type AdapterMintPhase,
   type AttachmentPayload,
@@ -49,28 +49,32 @@ export type AgentEvent = {
   outcome?: AdapterMintOutcome;
 };
 
+type CodexMessage = { id: string; role: "user" | "assistant"; text: string };
+
 export type CodexActivity = {
   id: string;
+  kind?: "turn_interrupted";
   source: "codex" | "chrome" | "projection" | "pomerado" | "verification";
   phase: "started" | "completed" | "failed" | "notice" | "interrupted";
   label: string;
   detail?: string;
   at?: string;
   updatedAt?: string;
+  afterMessage?: Pick<CodexMessage, "id" | "role">;
 };
 
 export type AgentSession = {
   runId?: string;
   runKind?: "codex";
   codexStatus?: string;
+  codexCanInterrupt?: boolean;
   codexWritePaused?: boolean;
   codexPauseMessage?: string | null;
-  codexMessages?: { id: string; role: "user" | "assistant"; text: string }[];
+  codexMessages?: CodexMessage[];
   codexActivity?: CodexActivity[];
   codexPrompt?: { id: string; message: string } | null;
-  codexTimeline?: string;
   codexBindingLost?: boolean;
-  finalResult?: { summary?: string; structuredData?: unknown } | null;
+  finalResult?: { summary?: string; errorCode?: string; structuredData?: unknown } | null;
   goal?: string;
   running?: boolean;
   stopRequested?: boolean;
@@ -126,7 +130,7 @@ type StartOverrides = {
   isTemplate?: boolean;
   surface?: Surface;
   attachments?: AttachmentPayload[];
-  plannerClient?: "classic";
+  plannerClient?: "classic" | "codex";
   options?: {
     clearEvents?: boolean;
     pendingStatus?: string;
@@ -291,10 +295,11 @@ function sessionStatusText(session?: AgentSession | null) {
       case "connecting": return "Connecting Codex...";
       case "idle": return session.codexBindingLost
         ? "Tab disconnected. Send a follow-up from the original tab to reconnect."
-        : session.codexWritePaused ? "Browser writes paused" : "Codex ready";
+        : session.codexWritePaused ? "Browser writes paused" : "";
       case "paused_read_only": return "Browser writes paused";
       case "running": return session.codexWritePaused ? "Checking the tab in read-only mode" : "Codex is working";
       case "awaiting_user": return "Waiting for your reply";
+      case "stopping": return "Stopping…";
       case "completed": return "Codex finished";
       case "failed": return "Codex run failed";
       case "stopped": return "Codex stopped";
@@ -390,7 +395,7 @@ function foreignSessionBlocksStart(session?: AgentSession | null) {
 
 function codexChatIsOpen(session?: AgentSession | null) {
   return session?.runKind === "codex" &&
-    ["connecting", "running", "idle", "awaiting_user", "paused_read_only"].includes(session.codexStatus || "");
+    ["connecting", "running", "idle", "awaiting_user", "paused_read_only", "stopping"].includes(session.codexStatus || "");
 }
 
 function applyEventToSession(
@@ -1100,16 +1105,13 @@ export function useAgentRunController({
         };
       }
 
-      const requiresClassic =
-        overrides.plannerClient === "classic" ||
-        overrides.isTemplate ||
-        Boolean(overrides.artifactFileName ?? artifactFileName) ||
-        Object.keys(overrides.inputValues || {}).length > 0 ||
-        Boolean(overrides.attachments?.length);
-      if (!requiresClassic &&
-          !await readClassicPlannerPreference() &&
-          await isCodexBrowserConfigured()) {
-        return startAgentAfterPreRunChecks({ ...overrides, surface }, tabId);
+      if (canStartCodexBrowserChat({
+        ...overrides,
+        surface,
+        artifactFileName: overrides.artifactFileName ?? artifactFileName,
+        codexBrowserAvailable: surface === BROWSER_DOM_SURFACE && await isCodexBrowserConfigured(),
+      })) {
+        return startAgentAfterPreRunChecks({ ...overrides, surface, plannerClient: "codex" }, tabId);
       }
 
       const classicStart = { ...overrides, surface, plannerClient: "classic" as const };
@@ -1310,11 +1312,14 @@ export function useAgentRunController({
     startTemplateQueueAfterPreRunChecks,
   ]);
 
+  const canInterruptCodex = Boolean(activeCodexRunId && session?.codexCanInterrupt &&
+    session.codexStatus !== "stopping" && !busyAction);
+
   const handleStop = useCallback(async () => {
     const tabId = attachedTabId ?? activeTabId ?? (await getActiveTabId());
 
-    if (activeCodexRunId && !await isCurrentCodexChat(tabId, activeCodexRunId)) return null;
-    const response = await stopAgentRun(tabId);
+    if (activeCodexRunId && (!canInterruptCodex || !await isCurrentCodexChat(tabId, activeCodexRunId))) return null;
+    const response = await stopAgentRun(tabId, activeCodexRunId ? { runId: activeCodexRunId } : undefined);
 
     if (!response?.ok) return response;
 
@@ -1336,7 +1341,7 @@ export function useAgentRunController({
     });
 
     return response;
-  }, [activeCodexRunId, activeTabId, attachedTabId, isCurrentCodexChat, refreshSessionView, stopAgentRun]);
+  }, [activeCodexRunId, activeTabId, attachedTabId, canInterruptCodex, isCurrentCodexChat, refreshSessionView, stopAgentRun]);
 
   const handleCodexSubmit = useCallback(async (text: string, messageId: string) => {
     const runId = session?.runId;
@@ -1552,8 +1557,9 @@ export function useAgentRunController({
   const openCodexChat = codexChatIsOpen(session);
   const runHasStarted = isRunning || openCodexChat || isAwaitingNavigation || busyAction === "start";
 
-  const canStop =
-    runHasStarted && !session?.stopRequested && busyAction !== "stop";
+  const canStop = session?.runKind === "codex"
+    ? canInterruptCodex
+    : runHasStarted && !session?.stopRequested && busyAction !== "stop";
 
   const canRefresh = busyAction !== "refresh";
 

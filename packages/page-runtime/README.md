@@ -14,7 +14,11 @@ The package keeps four kinds of artifact:
 
 Adapters are always returned in canonical runtime order, regardless of caller
 input. The existing extension and Browserbase hosts continue to use
-`PAGE_RUNTIME_SCRIPT_FILES`; that full 30-source order is unchanged.
+`PAGE_RUNTIME_SCRIPT_FILES` from the package root for their 30-source aggregate.
+The `/node` export supplies the full selective catalog for Node hosts.
+`PAGE_RUNTIME_IDENTITY_VERSION` identifies the compatible injected browser
+layers. The package release can change independently when those bytes stay the
+same.
 The extension appends its Chrome-only `content-scripts/agent.js` bridge from an
 extension-owned inventory; that bridge is not part of this package.
 
@@ -111,11 +115,12 @@ await session.runActions({
 });
 ```
 
-`session` is a consumer-host API; this package implements its page actions and
-publishes the contract, not the host session or teaching recorder. Descriptor
-`parameters` omit the `type` discriminator; hosts add `{ type: name }` when
-constructing an action. `description` belongs to the batch envelope, never to an
-individual page action.
+The host supplies the driver that runs these page actions. The
+`@webgpt-mundhada/page-runtime/browser-session` export sequences browser
+operations, binds observations to the live document, and verifies reviewed named
+tools before optional projection. Legacy actions retain their observation IDs.
+The host adds `{ type: name }` to the action parameters when constructing an
+action. Set `description` on the action batch.
 
 Batch only actions whose targets and inputs are already known. A navigation or
 newly revealed dependency requires a fresh observation before the next batch.

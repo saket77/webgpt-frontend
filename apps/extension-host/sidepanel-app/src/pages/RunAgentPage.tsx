@@ -45,7 +45,7 @@ export default function RunAgentPage(props: RunAgentPageProps) {
           canStop={controller.canStop}
           canReset={controller.canReset}
           onSend={controller.handleCodexSubmit}
-          onStop={() => void controller.handleStop()}
+          onStop={controller.handleStop}
           onReset={() => void controller.handleReset()}
         />
       ) : <AgentChatPanel

@@ -315,30 +315,14 @@ npm run cloud:run -- --planner codex \
 ```
 
 Type follow-ups or answers to Codex questions in the terminal. This host
-supports read-only tools in the bound document. After the turn completes,
-prepare another page at the same URL and type `:new` to bind that document in a
-fresh chat. Type `:quit` or press Ctrl+C to close the chat and disconnect.
-The CLI prints each chat's timeline path under
-`.webgpt-cloud-runs/browserbase-codex/` by default, or under
-`browserbase-codex` in `--logs-dir`. With a loopback planner, the backend's
-registry stores adapter source, approval receipts, and reusable verification
-checks. The CLI mounts matching approved adapters before the turn, then Codex
-reads the live page on its first observation.
-
-Start the backend from its planner-server directory. If you set
-`WEBGPT_ARTIFACTS_DIR`, use the same absolute path for the backend and CLI.
-To reuse a registry from an earlier CLI run, point both processes at that
-run's `browserbase-codex` directory. With a hosted projection backend the
-CLI keeps its existing local registry in the logs directory.
-
-For the Toolshop comparison, prepare **Pliers** sorted **Price (Low - High)**
-before asking each host to mint `toolshop_read_top_five`. Check the first five
-names and prices against the page and accept the passing same-tab candidate.
-Prepare a fresh document with **Hand Tools** and the same sort before the next
-chat. Ask Codex to invoke the saved tool once and compare the returned rows
-with the live page. Start with empty Chrome and Browserbase registry profiles.
-Keep each reviewed source, SHA-256, and mint and reuse
-timelines. A `--dry-run` checks the CLI arguments without connecting.
+supports observation and read-only extraction in the bound document. Site
+adapter minting and reuse require a host with reviewed-tool execution, such as
+Chrome. After the turn completes, prepare another page at the same URL and
+type `:new` to bind that document in a fresh chat. Type `:quit` or press Ctrl+C
+to close the chat and disconnect. The CLI prints each chat's timeline path
+under `.webgpt-cloud-runs/browserbase-codex/` by default, or under
+`browserbase-codex` in `--logs-dir`. A `--dry-run` checks the CLI arguments
+without connecting.
 
 ## WebGPT Cloud Service
 
