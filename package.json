@@ -11,7 +11,9 @@
   "scripts": {
     "build": "node scripts/build-extension.mjs",
     "test": "npm run build && node --test test/*.test.mjs",
+    "test:store": "node scripts/test-chrome.mjs --store",
     "test:chrome": "npm run build && node scripts/test-chrome.mjs",
+    "package:store": "WEBGPT_HOSTED_ORIGIN=https://webgpt-backend-production.up.railway.app node scripts/package-extension.mjs --output webgpt-chrome-store.zip",
     "package:extension": "node scripts/package-extension.mjs",
     "smoke:extension": "node scripts/smoke-extension.mjs",
     "test:service": "npm run build && node scripts/test-service.mjs"

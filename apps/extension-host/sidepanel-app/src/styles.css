@@ -291,3 +291,14 @@ body {
   overflow-wrap: anywhere;
   font: 12px/1.4 ui-monospace, monospace;
 }
+
+.setup-command {
+  display: block;
+  background: var(--wg-purple-soft);
+  color: var(--wg-panel-soft);
+  font-size: 13px;
+  padding: 10px 12px;
+  overflow-wrap: anywhere;
+  border-radius: 8px;
+  user-select: all;
+}

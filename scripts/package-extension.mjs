@@ -23,5 +23,5 @@ if (!skipBuild) execFileSync("npm", ["run", "build"], { cwd: root, stdio: "inher
 execFileSync("node", [join(root, "scripts", "smoke-extension.mjs")], { stdio: "inherit" });
 mkdirSync(dirname(output), { recursive: true });
 rmSync(output, { force: true });
-execFileSync("zip", ["-q", "-r", output, "."], { cwd: dist });
+execFileSync("zip", ["-X", "-q", "-r", output, ".", "-x", "*.DS_Store"], { cwd: dist });
 console.log(`Packaged extension at ${output}`);

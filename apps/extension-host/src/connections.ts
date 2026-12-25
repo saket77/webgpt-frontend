@@ -7,11 +7,11 @@ import { TabRegistry } from './bridge/tabRegistry.js';
 import type { Selection } from './bridge/types.js';
 import { validRelay, type Pick } from './protocol.js';
 import { diagnostics, type Report, type Reason } from './diagnostics.js';
-import { WS_ORIGIN } from './slot.js';
+import type { Owner } from './routes.js';
 
 const pickerUrl = chrome.runtime.getURL('connect.html');
 
-type Pending = Pick & { report: Report; tabId?: number; suggested?: number; accepting?: boolean };
+type Pending = Pick & { owner: Owner; report: Report; tabId?: number; suggested?: number; accepting?: boolean };
 
 // The control socket alone can supply a relay URL. A picker page can only act on
 // its own request, identified by Chrome's sender tab ID, never a query parameter.
@@ -23,8 +23,11 @@ export class Connections {
   private ready = Promise.all([this.registry.ready, this.groups.ready]);
   private pending = new Map<string, Pending>();
   private active = new Map<string, ClientSession>();
+  // One queue across control sockets. Before committing each selection the
+  // picker rereads current ownership, including the winner of any prior race.
+  private approval = Promise.resolve();
 
-  constructor(private changed: () => void, private notify: (frame: object) => void) {
+  constructor(private changed: () => void) {
     this.registry.onChange = changed;
     this.listeners.add(chrome.tabs.onRemoved, tabId => this.cancelTab(tabId));
     this.listeners.add(chrome.tabs.onUpdated, (tabId, change) => {
@@ -52,22 +55,24 @@ export class Connections {
     report?.(event, 'user');
   }
 
-  async request(pick: Pick) {
+  async request(pick: Pick, owner: Owner) {
     const { sessionId } = pick;
     if (this.pending.has(sessionId) || this.active.has(sessionId)) return;
-    const report = diagnostics(sessionId, this.notify, () => this.describe(sessionId).tabIds.length);
-    if (!validRelay(pick.relayUrl, WS_ORIGIN)) {
+    const report = diagnostics(sessionId, owner.send, () => this.describe(sessionId).tabIds.length);
+    if (!validRelay(pick.relayUrl, owner.origin)) {
       report('connection_error', 'relay_failed');
-      this.notify({ type: 'reject', sessionId });
+      owner.send({ type: 'reject', sessionId });
       throw new Error('Invalid WebGPT relay address.');
     }
-    const request: Pending = { ...pick, report };
+    const request: Pending = {
+      type: 'pick', sessionId, client: pick.client, internal: pick.internal, relayUrl: pick.relayUrl, owner, report,
+    };
     this.pending.set(sessionId, request);
     this.refresh();
     try {
       await this.ready;
       const [current] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-      request.suggested = current?.id;
+      if (owner.source !== 'local') request.suggested = current?.id;
       if (!this.pending.has(sessionId)) return;
       const tab = await chrome.tabs.create({ url: pickerUrl, active: true });
       request.tabId = tab.id!;
@@ -90,13 +95,18 @@ export class Connections {
     if (type === 'candidates') {
       const { tabs, groups } = await this.picker.candidates();
       // Keep the private nonce and control connection out of the picker.
-      return { client: request.client, suggested: request.suggested, tabs, groups };
+      return { client: request.client, route: request.owner.source, suggested: request.suggested, tabs, groups };
     }
     if (type === 'reject') return this.reject(request.sessionId, 'user');
     if (type !== 'approve' || !selection) throw new Error('Choose tabs to share.');
     request.accepting = true;
     try {
-      await this.connect(request, selection);
+      const action = this.approval.then(async () => {
+        if (this.pending.get(request.sessionId) !== request) throw new Error('This request expired.');
+        await this.connect(request, selection);
+      });
+      this.approval = action.catch(() => {});
+      await action;
     } catch (error) {
       this.reject(request.sessionId, 'picker_failed');
       throw error;
@@ -128,7 +138,7 @@ export class Connections {
       void this.registry.releaseAll(session);
       void this.groups.orphan(session);
       this.refresh();
-      if (relayClosedFirst) this.notify({ type: 'disconnect', sessionId });
+      if (relayClosedFirst) request.owner.send({ type: 'disconnect', sessionId });
     };
     this.groups.register(session);
     try {
@@ -151,6 +161,7 @@ export class Connections {
     } catch (error) {
       this.active.delete(sessionId);
       session.close('Could not share these tabs');
+      await this.registry.releaseAll(session);
       throw error;
     }
   }
@@ -167,7 +178,7 @@ export class Connections {
     const request = this.pending.get(sessionId);
     if (!request) return;
     request.report(reason === 'user' || reason === 'picker_closed' ? 'picker_rejected' : 'connection_error', reason);
-    this.notify({ type: 'reject', sessionId });
+    request.owner.send({ type: 'reject', sessionId });
     this.end(sessionId);
   }
 
@@ -181,8 +192,4 @@ export class Connections {
     this.refresh();
   }
 
-  retain(ids: Set<string>) {
-    for (const id of [...this.pending.keys(), ...this.active.keys()])
-      if (!ids.has(id)) this.end(id);
-  }
 }

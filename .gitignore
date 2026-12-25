@@ -6,3 +6,4 @@ dist/
 .env.*.local
 apps/extension-host/dist-extension/
 webgpt-chrome-extension.zip
+webgpt-chrome-store.zip

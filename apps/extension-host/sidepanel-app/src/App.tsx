@@ -42,7 +42,7 @@ export default function App() {
       <AppShell.Header className="app-header">
         <Group h="100%" justify="space-between" wrap="nowrap">
           <Text fw={650}>WebGPT <Text span size="xs">{state?.slot.toUpperCase()}</Text></Text>
-          {ready && <Button size="compact-sm" color="white" variant="subtle" onClick={() => setManager(true)}>
+          {state && <Button size="compact-sm" color="white" variant="subtle" onClick={() => setManager(true)}>
             Sessions ({state.sessions.length})
           </Button>}
         </Group>
@@ -61,6 +61,14 @@ export default function App() {
             />
           ) : (
             <Paper p="lg" radius="xl" className="pairing-card">
+              {state?.slot === "hosted" && (
+                <Stack gap="xs" mb="lg">
+                  <Text size="lg" fw={650}>Use WebGPT locally</Text>
+                  <Text size="sm">On your Mac, add this command to Claude or Codex as a local MCP server.</Text>
+                  <code className="setup-command">npx -y @webgpt/mcp@latest --extension</code>
+                  <Text size="sm">Ask the client to connect, then choose the tabs to share. Local sessions work without pairing. Manage access in Sessions.</Text>
+                </Stack>
+              )}
               {state?.connection === "pair" ? (
                 <form onSubmit={event => {
                   event.preventDefault();
@@ -68,7 +76,7 @@ export default function App() {
                   setCode("");
                 }}>
                   <Stack>
-                    <Text size="lg" fw={650}>Pair this Chrome profile</Text>
+                    <Text size="lg" fw={650}>{state.slot === "hosted" ? "Pair the hosted pilot" : "Pair this Chrome profile"}</Text>
                     <Text size="sm" style={{ overflowWrap: "anywhere" }}>
                       {state.slot === "hosted"
                         ? <>Enter the 8-digit pairing code for <strong>{state.hostedHost}</strong>. This service will receive your chats and data from the tabs you share.</>
@@ -86,16 +94,16 @@ export default function App() {
           )}
         </div>
       </AppShell.Main>
-      <Modal opened={manager && ready} onClose={() => setManager(false)} title="Browser sessions" radius="lg">
+      <Modal opened={manager} onClose={() => setManager(false)} title="Browser sessions" radius="lg">
         <Stack>
-          {!state?.sessions.length && <Text size="sm">No shared tabs yet. Send a message to start a chat.</Text>}
+          {!state?.sessions.length && <Text size="sm">No shared tabs yet. Ask your local client to connect or start a paired chat.</Text>}
           {state?.sessions.map(item => (
             <Paper key={item.sessionId} withBorder p="sm" radius="md">
               <Text className="session-name" fw={600}><span className="group-dot" style={{ backgroundColor: item.color }} />{item.client}</Text>
-              <Text size="sm" c="dimmed">{statusNames[item.status]} · {item.tabIds.length} {item.tabIds.length === 1 ? "tab" : "tabs"} · {item.internal ? "Side panel" : "External client"}</Text>
+              <Text size="sm" c="dimmed">{item.route === "hosted" ? "Hosted" : item.route === "local" ? "Local" : item.route.toUpperCase()} · {statusNames[item.status]} · {item.tabIds.length} {item.tabIds.length === 1 ? "tab" : "tabs"} · {item.internal ? "Side panel" : "External client"}</Text>
               {item.internal && <Text size="sm" lineClamp={1}>{item.messages[0]?.text}</Text>}
               {!item.internal && <Text size="sm" lineClamp={1}>{item.activities.at(-1)?.label}</Text>}
-              <RunId id={item.sessionId} client={item.client} />
+              <RunId id={item.runId} client={item.client} />
               <Group gap="xs" mt="sm">
                 {item.status === "running" && <Button size="compact-sm" variant="light" color="orange" onClick={() => void run({ type: "stop", sessionId: item.sessionId })}>Stop</Button>}
                 {item.internal && <Button size="compact-sm" variant="light" onClick={() => {

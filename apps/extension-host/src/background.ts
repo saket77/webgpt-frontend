@@ -1,11 +1,11 @@
 import { Connections } from './connections.js';
 import { loadIdentity } from './pairing.js';
-import { record, type Frame, type Session, type State, type Transcript } from './protocol.js';
+import type { Frame, State } from './protocol.js';
+import { LocalClients } from './local.js';
+import { Route } from './routes.js';
 import { SLOT, WS_ORIGIN } from './slot.js';
 
 const hostedHost = SLOT === 'hosted' ? new URL(WS_ORIGIN).host : undefined;
-const logs = new Map<string, Transcript>();
-let sessions: Session[] = [];
 let socket: WebSocket | undefined;
 let connection: State['connection'] = 'connecting';
 let error: string | undefined;
@@ -18,15 +18,9 @@ let needsCode = false;
 // picker payload, panel state or content script.
 const identity = loadIdentity(chrome.storage.local, WS_ORIGIN);
 
-function logFor(id: string): Transcript {
-  if (!logs.has(id)) logs.set(id, { messages: [], activities: [] });
-  return logs.get(id)!;
-}
-
 function snapshot(): State {
-  return { slot: SLOT, hostedHost, connection, error, sessions: sessions.map(session => ({
-    ...session, ...logFor(session.sessionId), ...connections.describe(session.sessionId),
-  })) };
+  return { slot: SLOT, hostedHost, connection, error,
+    sessions: [primary, ...local.active.values()].flatMap(route => route.views()) };
 }
 
 function changed() {
@@ -39,17 +33,9 @@ function notify(frame: object) {
     socket.send(JSON.stringify(frame));
 }
 
-const connections = new Connections(changed, notify);
-
-function replaceSessions(list: Session[]) {
-  sessions = list.map(({ sessionId, client, status, internal }) => ({ sessionId, client, status, internal }));
-  const ids = new Set(sessions.map(item => item.sessionId));
-  connections.retain(ids);
-  for (const id of logs.keys()) if (!ids.has(id)) logs.delete(id);
-  for (const item of sessions) {
-    if (item.status === 'idle' || item.status === 'stopped') delete logFor(item.sessionId).question;
-  }
-}
+const connections = new Connections(changed);
+const primary = new Route({ source: SLOT, origin: WS_ORIGIN, send: notify }, connections);
+const local = new LocalClients(connections, changed);
 
 async function receive(ws: WebSocket, frame: Frame) {
   if (ws !== socket || frame.type === 'pong') return;
@@ -70,13 +56,10 @@ async function receive(ws: WebSocket, frame: Frame) {
     connection = 'ready';
     failures = 0;
     error = undefined;
-    replaceSessions(frame.sessions);
+    primary.replace(frame.sessions);
     keepalive = setInterval(() => notify({ type: 'ping' }), 20_000);
   } else if (connection === 'ready') {
-    if (frame.type === 'sessions') replaceSessions(frame.sessions);
-    else if (frame.type === 'pick') await connections.request(frame);
-    else if (frame.type === 'message' || frame.type === 'activity' || frame.type === 'question')
-      record(logFor(frame.sessionId), frame);
+    await primary.receive(frame);
   }
   changed();
 }
@@ -115,7 +98,7 @@ async function connect(code?: string) {
     clearInterval(keepalive);
     if (!credentials.token) needsCode = true;
     connection = needsCode ? 'pair' : 'offline';
-    replaceSessions([]);
+    primary.replace([]);
     if (!error) error = hostedHost ? 'Cannot reach WebGPT at ' + hostedHost + '.'
       : 'Cannot reach WebGPT. Check that the local service is running.';
     changed();
@@ -129,18 +112,17 @@ async function panel({ type, code, sessionId, text, id }: PanelAction) {
   if (type === 'state') return snapshot();
   if (type === 'pair' && connection === 'pair' && code && /^\d{8}$/.test(code)) return connect(code);
   if (type === 'retry') return connect();
+  if ((type === 'disconnect' || type === 'stop') && sessionId) {
+    const owner = [primary, ...local.active.values()].find(route => route.sessions.has(sessionId));
+    if (!owner) throw new Error('This session is no longer available.');
+    return owner.action(sessionId, type);
+  }
   if (connection !== 'ready' || socket?.readyState !== WebSocket.OPEN) throw new Error('Connect to WebGPT first.');
-  const session = sessions.find(item => item.sessionId === sessionId);
+  const session = sessionId ? primary.sessions.get(sessionId) : undefined;
   error = undefined;
-  if (session && (type === 'disconnect' || type === 'stop')) connections.userAction(session.sessionId, type);
-  if (type === 'disconnect' && session) {
-    notify({ type, sessionId });
-    connections.end(session.sessionId);
-  } else if (type === 'stop' && session) {
-    notify({ type, sessionId });
-  } else if (type === 'answer' && session?.internal && id && id === logFor(session.sessionId).question?.id && text?.trim()) {
+  if (type === 'answer' && session?.internal && id && id === session.question?.id && text?.trim()) {
     notify({ type, sessionId, id, text });
-    delete logFor(session.sessionId).question;
+    delete session.question;
   } else if (type === 'chat' && text?.trim() && (!sessionId || session?.internal)) {
     notify({ type, text, sessionId });
   } else {
@@ -149,11 +131,25 @@ async function panel({ type, code, sessionId, text, id }: PanelAction) {
   changed();
 }
 
+async function bootstrap(sender: chrome.runtime.MessageSender, fragment: unknown) {
+  if (sender.tab?.id === undefined || sender.tab.incognito || sender.frameId !== 0)
+    throw new Error('Open the local client in a regular Chrome profile.');
+  // Chrome can report the navigation URL in MessageSender even after
+  // replaceState. Accept only that same fragment or the stripped page.
+  const page = chrome.runtime.getURL('local-connect.html');
+  if (typeof fragment !== 'string' || (sender.url !== page && sender.url !== page + fragment))
+    throw new Error('Invalid local connection page.');
+  const tab = await chrome.tabs.get(sender.tab.id);
+  if (tab.url !== page || tab.pendingUrl || tab.incognito) throw new Error('This request has expired.');
+  return local.open(fragment, (await identity).profile);
+}
+
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (sender.id !== chrome.runtime.id || sender.frameId && sender.frameId !== 0) return;
   const result = sender.url === chrome.runtime.getURL('sidepanel.html') ? panel(message)
     : sender.url === chrome.runtime.getURL('connect.html') ? connections.fromPicker(sender, message.type, message.selection)
-      : undefined;
+      : message.type === 'local-connect'
+        ? bootstrap(sender, message.fragment) : undefined;
   if (!result) return;
   result.then(value => respond({ value }), reason => respond({ error: reason.message }));
   return true;

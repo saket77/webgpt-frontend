@@ -1,6 +1,7 @@
 // Local integration only. Neither connect to a real WebGPT daemon nor open a user profile.
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -10,6 +11,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { chromium } from 'playwright-core';
 import { WebSocketServer } from 'ws';
 
+const testStore = process.argv.includes('--store');
 const root = await mkdtemp(join(tmpdir(), 'webgpt-test-'));
 const extension = join(root, 'extension');
 const server = createServer((req, res) => {
@@ -20,6 +22,12 @@ const sockets = new WebSocketServer({ server });
 const code = '17032145';
 const token = randomUUID();
 const sessions = new Map();
+const localFrames = [];
+const ticket = randomBytes(32).toString('base64url');
+const localSession = { sessionId: 'chat', client: 'Local Claude', internal: false, status: 'connecting' };
+let localControl;
+let goOffline = false;
+const localSend = frame => localControl.send(JSON.stringify(frame));
 const relays = new Map();
 const clients = new Map();
 const controlEvents = [];
@@ -70,7 +78,29 @@ function received(frame) {
 }
 sockets.on('connection', (socket, req) => {
   const url = new URL(req.url, http);
+  if (url.pathname === '/local/' + ticket) {
+    assert.equal(req.headers.origin, from);
+    assert.equal(url.search, '');
+    assert.equal(localControl, undefined);
+    localControl = socket;
+    socket.on('message', raw => {
+      const frame = JSON.parse(raw);
+      localFrames.push(frame);
+      if (frame.type === 'hello') {
+        profile ??= frame.profile;
+        assert.match(profile, /^[\da-f-]{36}$/);
+        assert.deepEqual(frame, { type: 'hello', profile });
+        localSend({ type: 'ready', sessions: [] });
+      } else if (frame.type === 'ping') localSend({ type: 'pong' });
+      else {
+        assert.equal(frame.sessionId, 'chat');
+        if (frame.type === 'disconnect') localSend({ type: 'sessions', sessions: [] });
+      }
+    });
+    return;
+  }
   if (url.pathname === '/extension') {
+    if (goOffline) return socket.close();
     assert.equal(req.headers.origin, from);
     profile ??= url.searchParams.get('profile');
     assert.match(profile, /^[\da-f-]{36}$/);
@@ -83,8 +113,13 @@ sockets.on('connection', (socket, req) => {
   if (side === 'relay') {
     assert.equal(req.headers.origin, from);
     relays.set(id, socket);
-    sessions.get(id).status = id === 'chat' ? 'running' : 'idle';
-    status();
+    if (id === 'local') {
+      localSession.status = 'idle';
+      localSend({ type: 'sessions', sessions: [localSession] });
+    } else {
+      sessions.get(id).status = id === 'chat' ? 'running' : 'idle';
+      status();
+    }
   } else clients.set(id, socket);
   const peer = () => side === 'relay' ? clients.get(id) : relays.get(id);
   socket.on('message', raw => peer()?.send(raw.toString()));
@@ -117,6 +152,13 @@ async function picker() {
 }
 async function approve(id, label, exclude) {
   const ui = await picker();
+  if (id === 'local') {
+    await ui.getByRole('heading', { name: 'Share tabs with a local client' }).waitFor();
+    assert.equal(await ui.locator('input:checked').count(), 0);
+    assert.ok(await ui.getByRole('button', { name: 'Share tabs' }).isDisabled());
+    assert.ok(!(await ui.locator('body').innerText()).includes(ticket));
+    await capture(ui, 'local-picker');
+  }
   if (exclude) assert.equal(await ui.getByRole('checkbox', { name: exclude }).count(), 0);
   for (const input of await ui.getByRole('checkbox').all()) await input.uncheck();
   await ui.getByRole('checkbox', { name: label }).check();
@@ -130,14 +172,18 @@ async function tabs() {
   return worker.evaluate(() => chrome.tabs.query({}));
 }
 
-try {
+async function exercise() {
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const port = server.address().port;
   http = 'http://127.0.0.1:' + port;
   ws = 'ws://127.0.0.1:' + port;
-  await cp(join(import.meta.dirname, '../apps/extension-host/dist-extension'), extension, { recursive: true });
-  await writeFile(join(extension, 'slot.js'), `export const SLOT = "dev"; export const PORT = ${port}; export const WS_ORIGIN = "${ws}";\n`);
+  if (testStore) {
+    execFileSync('unzip', ['-q', join(import.meta.dirname, '../webgpt-chrome-store.zip'), '-d', extension]);
+  } else {
+    await cp(join(import.meta.dirname, '../apps/extension-host/dist-extension'), extension, { recursive: true });
+    await writeFile(join(extension, 'slot.js'), `export const SLOT = "dev"; export const PORT = ${port}; export const WS_ORIGIN = "${ws}";\n`);
+  }
   context = await chromium.launchPersistentContext(join(root, 'profile'), {
     channel: 'chromium', headless: true, executablePath: process.env.WEBGPT_TEST_CHROMIUM_EXECUTABLE,
     args: ['--disable-background-networking', '--disable-extensions-except=' + extension, '--load-extension=' + extension],
@@ -150,6 +196,33 @@ try {
   await panel.goto(from + '/sidepanel.html');
   await panel.getByLabel('Pairing code').waitFor();
   await capture(panel, 'pair');
+  const bootstrap = await context.newPage();
+  await bootstrap.goto(from + '/local-connect.html#' + port + '.' + ticket, { waitUntil: 'commit' });
+  await until(() => localControl && bootstrap.isClosed(), 'local client ready without pairing');
+  assert.equal(control, undefined);
+  assert.ok(!JSON.stringify(await worker.evaluate(() => chrome.storage.local.get())).includes(ticket));
+  console.log('Local ticket handshake without hosted pairing passed');
+  if (testStore) {
+    await panel.getByText('Use WebGPT locally').waitFor();
+    await panel.getByText('Pair the hosted pilot').waitFor();
+    await panel.getByText('npx -y @webgpt/mcp@latest --extension').waitFor();
+    const demo = await page('Notebook');
+    localSend({ type: 'sessions', sessions: [localSession] });
+    localSend({ type: 'pick', sessionId: 'chat', client: localSession.client, relayUrl: ws + '/relay/local' });
+    const local = await approve('local', 'Notebook');
+    await local.pages()[0].getByLabel('Local input').fill('Local only');
+    assert.equal(await demo.getByLabel('Local input').inputValue(), 'Local only');
+    await panel.getByRole('button', { name: 'Sessions (1)' }).click();
+    await panel.getByText(/Local · Connected · 1 tab/).waitFor();
+    await capture(panel, 'local-session');
+    localControl.close();
+    await until(() => relays.get('local').readyState === 3, 'local termination');
+    assert.ok(!demo.isClosed());
+    assert.equal(control, undefined);
+    await panel.getByText(/No shared tabs yet/).waitFor();
+    console.log('Unmodified store ZIP, unpaired setup, real local CDP and client exit passed');
+    return;
+  }
   const pair = async value => {
     await panel.getByLabel('Pairing code').fill(value);
     await panel.getByRole('button', { name: 'Pair profile' }).click();
@@ -167,6 +240,7 @@ try {
   const first = await page('Alpha');
   const second = await page('Beta');
   await page('Gamma');
+  const localPage = await page('LocalExample');
   pick('one', 'External A');
   const a = await approve('one', 'Alpha');
   assert.deepEqual(a.pages().map(page => page.url()), [first.url()]);
@@ -251,10 +325,38 @@ try {
   assert.ok(event('adopt', 'group_adopted'));
   assert.doesNotMatch(JSON.stringify(diagnosticFrames), /External example|Hello through CDP|Alpha|Beta|Gamma|http:/);
   console.log('Session-scoped picker, debugger, group and lifecycle diagnostics passed');
+
+  // Reuse the hosted chat run ID deliberately. Access and diagnostics must
+  // remain scoped to the process that opened each control connection.
+  localSend({ type: 'sessions', sessions: [localSession] });
+  localSend({ type: 'pick', sessionId: 'chat', client: localSession.client, relayUrl: ws + '/relay/local' });
+  const local = await approve('local', 'LocalExample', 'Gamma');
+  assert.deepEqual(local.pages().map(p => p.url()), [localPage.url()]);
+  assert.deepEqual(chat.pages().map(p => p.url()), [http + '/Gamma']);
+  assert.ok(localFrames.some(frame => frame.event === 'picker_approved'));
+  await panel.getByText('Local Claude', { exact: true }).waitFor();
+  await panel.getByText(/Local · Connected · 1 tab/).waitFor();
+  await capture(panel, 'local-and-panel');
+  goOffline = true;
+  control.close();
+  await until(async () => await panel.getByRole('button', { name: 'Disconnect', exact: true }).count() === 1, 'local session only');
+  await until(() => relays.get('chat').readyState === 3, 'hosted disconnect');
+  await local.pages()[0].getByLabel('Local input').fill('After hosted disconnect');
+  assert.equal(await localPage.getByLabel('Local input').inputValue(), 'After hosted disconnect');
+  await panel.getByRole('button', { name: 'Disconnect', exact: true }).click();
+  await until(() => relays.get('local').readyState === 3, 'local disconnect');
+  assert.equal(localFrames.filter(f => f.type === 'disconnect').length, 1);
+  assert.ok(!localPage.isClosed());
+  assert.ok(!JSON.stringify(localFrames).includes(token));
+  console.log('Same-ID local and panel sessions, separate diagnostics, offline browsing and local disconnect passed');
+}
+
+try {
+  await exercise();
 } catch (error) {
   if (context) {
     for (const p of context.pages().filter(p => p.url().startsWith('chrome-extension:')))
-      console.error(p.url(), (await p.locator('body').innerText({ timeout: 1000 }).catch(() => '')).slice(0, 256));
+      console.error(p.url().split('#')[0], (await p.locator('body').innerText({ timeout: 1000 }).catch(() => '')).slice(0, 256));
   }
   throw error;
 } finally {

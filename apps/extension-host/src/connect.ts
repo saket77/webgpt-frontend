@@ -1,11 +1,6 @@
 import type { Candidates, Selection } from './bridge/types.js';
 import { SLOT, WS_ORIGIN } from './slot.js';
 
-if (SLOT === 'hosted') {
-  document.querySelector('header')!.append(' HOSTED');
-  document.querySelector('h1')!.textContent = 'Share tabs with ' + new URL(WS_ORIGIN).host;
-}
-
 const form = document.querySelector('form')!;
 const share = document.querySelector<HTMLButtonElement>('button[type="submit"]')!;
 const cancel = document.querySelector<HTMLButtonElement>('#cancel')!;
@@ -41,7 +36,17 @@ function failed(reason: Error) {
 }
 
 async function load() {
-  const data: Candidates & { client: string; suggested?: number } = await call('candidates');
+  const data: Candidates & { client: string; suggested?: number; route: string } = await call('candidates');
+  if (data.route === 'local') {
+    document.querySelector('header')!.append(' LOCAL');
+    document.querySelector('h1')!.textContent = 'Share tabs with a local client';
+    document.querySelector('#notice')!.textContent =
+      'Only approve a request you started. The client supplies its name and may send page data to its AI provider.';
+  } else if (SLOT === 'hosted') {
+    document.querySelector('header')!.append(' HOSTED');
+    document.querySelector('h1')!.textContent = 'Share tabs with ' + new URL(WS_ORIGIN).host;
+    document.querySelector('#notice')!.textContent = 'The hosted service receives data from the tabs you share.';
+  }
   document.querySelector('#client')!.textContent = data.client;
   for (const tab of data.tabs)
     option(tabs, 'tab', tab.id!, tab.title || 'Untitled', tab.url && tab.url !== 'about:blank' ? new URL(tab.url).origin : 'Blank page', tab.id === data.suggested);

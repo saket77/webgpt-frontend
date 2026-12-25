@@ -19,7 +19,7 @@ export type Transcript = {
   activities: Activity[];
   question?: { id: string; text: string };
 };
-export type SessionView = Session & Transcript & { tabIds: number[]; color?: string };
+export type SessionView = Session & Transcript & { runId: string; route: State['slot'] | 'local'; tabIds: number[]; color?: string };
 export type State = {
   slot: 'dev' | 'qa' | 'hosted';
   hostedHost?: string;
@@ -36,7 +36,7 @@ export type Pick = {
 };
 export type Frame =
   | Pick
-  | { type: 'ready'; token: string; sessions: Session[] }
+  | { type: 'ready'; token?: string; sessions: Session[] }
   | { type: 'sessions'; sessions: Session[] }
   | { type: 'error'; message: string; code?: string; sessionId?: string }
   | { type: 'activity'; sessionId: string; label: string; phase: string; source: string }

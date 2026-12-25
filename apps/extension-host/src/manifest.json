@@ -1,7 +1,8 @@
 {
   "manifest_version": 3,
   "name": "WebGPT (Dev)",
-  "version": "2.0.0",
+  "version": "2.1.0",
+  "description": "Share selected Chrome tabs with a local WebGPT MCP client or a paired WebGPT side-panel planner.",
   "permissions": [
     "debugger",
     "tabs",
