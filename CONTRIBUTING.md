@@ -1,46 +1,64 @@
-# Contributing to Patchwork
+# Developing WebGPT for Chrome
 
-| Area | Entry point |
-| --- | --- |
-| Chrome side panel | [React app](apps/extension-host/sidepanel-app/src/App.tsx) |
-| Chrome admission, debugger and socket | [Chrome host](apps/extension-host/src/background/runtime/codexBrowser.js) |
-| Chrome verification and reviewed tool execution | [Page runtime](apps/extension-host/src/background/runtime/codexPageRuntime.js) |
-| Browserbase terminal and runner | [Codex host entry](apps/browserbase-host/src/runCodex.js) |
-| Browserbase document binding and reviewed tools | [CDP host](apps/browserbase-host/src/codexHost.js) and [page tools](apps/browserbase-host/src/pageTools.js) |
-| Shared workflow, proof and recovery | [Browser session](packages/page-runtime/src/browser-session.js) |
-| Optional async Browserbase service | [Cloud service](apps/webgpt-cloud-service/README.md) |
+Install the workspace once with `npm ci` at the repository root. The application contains a TypeScript Manifest V3 service worker, a consent page, and a React side panel. The backend owns the MCP server, Playwright engine, agent orchestration and Pomerado.
 
-Keep the transport responsible for attaching to the correct page, detecting
-document changes and returning receipts. The [shared package](packages/page-runtime/README.md)
-checks reviewed tools and evidence. Keep site-specific decisions out of host
-and planner code. The package also supports [optional page adapters](packages/page-runtime/docs/site-adapter-authoring.md).
+## Trace a session
 
-## Local checks
+1. [background.ts](apps/extension-host/src/background.ts) loads a profile UUID and local credential, opens the slot's loopback control WebSocket, and sends a hello. Ping frames and a reconnect alarm keep the paired link available.
+2. [connections.ts](apps/extension-host/src/connections.ts) receives a pending request. Only the extension's own [picker](apps/extension-host/src/connect.ts) in the designated tab can accept or reject that request. It never receives the relay credential.
+3. [TabPicker](apps/extension-host/src/bridge/tabPicker.ts) rechecks availability. [TabRegistry](apps/extension-host/src/bridge/tabRegistry.ts) and [TabGroupManager](apps/extension-host/src/bridge/tabGroupManager.ts) track ownership and Chrome group changes.
+4. [ClientSession](apps/extension-host/src/bridge/clientSession.ts) routes the approved client's raw CDP commands over a dedicated, one-use local relay. [cdpPolicy](apps/extension-host/src/bridge/cdpPolicy.ts) blocks browser-wide changes and target discovery outside that session.
+5. The [panel](apps/extension-host/sidepanel-app/src/App.tsx) reads a sanitized session list, transcript and activity. A first message opens a picker through the service. Later turns, Stop and question replies use the same session ID. Disconnect drops that client's tab ownership.
 
-Use Node 24 and run the following from the workspace root.
+The session ID also identifies the run. [Diagnostics](apps/extension-host/src/diagnostics.ts) use the paired control connection. A session can emit 64 frames per minute, with the final four reserved for Stop and Disconnect. Debugger command failures are capped at three per minute. Keep the event and reason lists synchronized with the service. A failed or disconnected socket may lose its last event.
+
+## Verify changes
 
 ```sh
-npm ci
-npm run build
-npm run smoke:extension
-npm run smoke:cloud
 npm test
+npm run lint --workspace sidepanel-app
+npm run smoke:extension
+npm run build -- --slot qa
+npm run smoke:extension
 ```
 
-The extension smoke check inspects the generated unpacked extension. The
-cloud smoke check validates CLI arguments without opening a browser session.
-For package changes run `npm run test:page-runtime:tarball` to install and
-load the package in a clean temporary consumer.
+`npm test` builds Dev and runs policy, protocol and transcript tests. The smoke check verifies the current unpacked manifest, slot, worker imports, assets and license files.
 
-To exercise Chrome against synthetic pages, build the extension and use a
-local Chromium executable that supports unpacked extensions. The Browserbase
-host test also needs the sibling backend and its dependencies.
+### Headless browser checks
+
+Set `WEBGPT_TEST_CHROMIUM_EXECUTABLE` to an extension-capable Chromium or Chrome for Testing binary if Playwright's default Chromium is absent. Both commands rebuild Dev, serve local fixtures and create disposable Chrome profiles. They require loopback connections and permission to launch a headless browser.
 
 ```sh
-WEBGPT_TEST_EXTENSION_CHROMIUM=1 \
-WEBGPT_TEST_CHROMIUM_EXECUTABLE="$CHROMIUM_EXECUTABLE_PATH" \
-node --test test/codexExtensionChromium.test.mjs test/reviewedPortableBrowser.test.mjs apps/browserbase-host/test/patchwork.test.mjs
+npm run test:chrome
+npm run test:service
 ```
 
-These tests use temporary browser profiles, an intercepted fixture and local
-loopback servers. A live Browserbase run requires separate provider access.
+- `test:chrome` uses a fixture relay and real Playwright CDP connections. It covers pairing, reconnection, consent, two simultaneous external clients, access restrictions, drag in and out, questions, Stop, follow-up and disconnect.
+- `test:service` additionally requires an installed backend checkout at `../webgpt-backend` or `WEBGPT_BACKEND_DIR`, the backend's supported Node.js version and its browser worker sandbox. It uses the backend's stdio MCP CLI and SDK against a temporary service home on a random port. The planner, capability author and reviewer are scripted. The service, browser workers, verification, publication and page effects are real. This check uses no model account or pre-existing Chrome profile.
+
+The service test runs both directions with a fresh service home and Chrome profile for each. Each profile has two independently approved tab groups. The labels `Claude` and `Codex` identify scripted stdio clients using the real MCP SDK.
+
+| Teaching session | Reuse session |
+| --- | --- |
+| External client labeled Claude | Existing side-panel chat |
+| Side-panel chat | External client labeled Codex |
+
+Short teaching calls wait for the next decision, and the test asserts zero status or wait calls. The teaching planner answers an evidence request, asks for a revision, verifies a draft tool and publishes a skill pinned to that tool. The other planner discovers and loads the skill, edits its own tab, inspects a checkpoint and resumes. Both tests verify the actual saved values, a third untouched tab, receipt digests and absence of extra author or reviewer calls.
+
+Both planners call `webgpt_session` with `diagnostics: "mint"`. The teacher sees the filtered planner and Pomerado exchange. The consumer sees its own skill and tool events. The tests compare the returned run IDs to the IDs copied from Sessions using a test-only clipboard. They check each run's `events.jsonl` and `timeline.md` and each teaching attempt's `conversation.jsonl` and `conversation.md`.
+
+When updating the vendored bridge, record the exact upstream revision, review its method policy and keep [the notices](apps/extension-host/src/bridge/UPSTREAM.md) in the distribution.
+
+### Verify a release
+
+From this repository, point the test at the installed backend, unpacked extension, Chromium executable and bundled Node binary. Only the disposable copy of the extension gets a temporary service port.
+
+```sh
+WEBGPT_BACKEND_DIR="$INSTALLED_BACKEND" \
+WEBGPT_TEST_EXTENSION_DIR="$INSTALLED_EXTENSION" \
+WEBGPT_TEST_CHROMIUM_EXECUTABLE="$CHROMIUM_EXECUTABLE" \
+WEBGPT_TEST_RUNS_DIR="$TMPDIR/webgpt-release-proof-$(date +%s)" \
+"$BUNDLED_NODE" scripts/test-service.mjs
+```
+
+Omit `WEBGPT_TEST_RUNS_DIR` to discard all fixtures. If set, it must name a new directory. A successful run exports four redacted synthetic histories under `runs/`. The test never exports the Chrome profiles, service credentials or capability stores.

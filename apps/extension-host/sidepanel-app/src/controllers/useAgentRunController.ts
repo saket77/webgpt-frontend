@@ -1,136 +1,77 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { SessionView, State } from "../../../src/protocol";
+export type { Activity as CodexActivity, SessionView as AgentSession } from "../../../src/protocol";
 
-type CodexMessage = { id: string; role: "user" | "assistant"; text: string };
+export type Command = { type: string; sessionId?: string; id?: string; text?: string; code?: string };
 
-export type CodexActivity = {
-  id: string;
-  kind?: "turn_interrupted";
-  source: "codex" | "chrome" | "pomerado" | "verification";
-  phase: "started" | "completed" | "failed" | "notice" | "interrupted";
-  label: string;
-  detail?: string;
-  at?: string;
-  updatedAt?: string;
-  afterMessage?: Pick<CodexMessage, "id" | "role">;
-};
-
-export type AgentSession = {
-  tabId?: number;
-  attachedTabId?: number;
-  runId?: string;
-  codexStatus?: string;
-  codexCanInterrupt?: boolean;
-  codexWritePaused?: boolean;
-  codexPauseMessage?: string | null;
-  codexMessages?: CodexMessage[];
-  codexActivity?: CodexActivity[];
-  codexPrompt?: { id: string; message: string } | null;
-  codexBindingLost?: boolean;
-  finalResult?: { summary?: string; errorCode?: string } | null;
-  running?: boolean;
-};
-
-type Action = "codexSend" | "stop" | "reset";
-
-async function sendToWorker(message: Record<string, unknown>) {
-  const reply = await chrome.runtime.sendMessage(message) as { ok?: boolean; session?: AgentSession; error?: string };
-  if (!reply?.ok) throw new Error(reply?.error || "The Patchwork service worker did not respond.");
-  return reply;
+async function send(command: Command) {
+  const response = await chrome.runtime.sendMessage(command);
+  if (response.error) throw new Error(response.error);
+  return response.value;
 }
 
 export function useAgentRunController() {
-  const [session, setSession] = useState<AgentSession>({});
-  const [activeTabId, setActiveTabId] = useState<number | null>(null);
-  const [busyAction, setBusyAction] = useState<Action | null>(null);
-  const [error, setError] = useState("");
-  const tabId = useRef<number | null>(null);
-  const bound = useRef(false);
-  const actionInFlight = useRef(false);
-  const requestVersion = useRef(0);
+  const [state, setState] = useState<State>();
+  const [selected, select] = useState<string | null>();
+  const [busyAction, setBusy] = useState<string>();
+  const [error, setError] = useState<string>();
+  const pendingChat = useRef<Set<string> | null>(null);
 
-  const readSession = useCallback(async (selected: number) => {
-    const version = ++requestVersion.current;
-    const { session: next } = await sendToWorker({ type: "WEBGPT_GET_SESSION", tabId: selected });
-    if (version !== requestVersion.current || tabId.current !== selected) return;
-    bound.current = Boolean(next?.runId);
-    setSession(next ?? {});
-  }, []);
-
-  const refreshActive = useCallback(async () => {
-    const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
-    const selected = active?.id ?? null;
-    setActiveTabId(selected);
-    if (!bound.current && !actionInFlight.current && selected !== null) {
-      tabId.current = selected;
-      await readSession(selected);
+  const update = useCallback(async () => {
+    try {
+      const next: State = await send({ type: "state" });
+      setState(next);
+      const newChat = next.sessions.find(s => s.internal && pendingChat.current && !pendingChat.current.has(s.sessionId));
+      if (newChat) {
+        select(newChat.sessionId);
+        pendingChat.current = null;
+      } else if (next.error) {
+        pendingChat.current = null;
+      }
+    } catch (reason) {
+      setError(String(reason));
     }
-  }, [readSession]);
-
-  const showError = useCallback((problem: unknown) => {
-    setError(problem instanceof Error ? problem.message : String(problem));
   }, []);
 
   useEffect(() => {
-    function refresh() { void refreshActive().catch(showError); }
-    function handleEvent(message: { type?: string; tabId?: number }) {
-      if (message.type === "WEBGPT_AGENT_EVENT" && typeof message.tabId === "number" && tabId.current === message.tabId) {
-        void readSession(message.tabId).catch(showError);
-      }
+    function receive(message: { type: string }) {
+      if (message.type === "changed") void update();
     }
-    refresh();
-    chrome.tabs.onActivated.addListener(refresh);
-    chrome.windows.onFocusChanged.addListener(refresh);
-    chrome.runtime.onMessage.addListener(handleEvent);
+    chrome.runtime.onMessage.addListener(receive);
+    const initial = window.setTimeout(() => void update(), 0);
     return () => {
-      requestVersion.current += 1;
-      chrome.tabs.onActivated.removeListener(refresh);
-      chrome.windows.onFocusChanged.removeListener(refresh);
-      chrome.runtime.onMessage.removeListener(handleEvent);
+      window.clearTimeout(initial);
+      chrome.runtime.onMessage.removeListener(receive);
     };
-  }, [readSession, refreshActive, showError]);
+  }, [update]);
 
-  async function perform(action: Action, message: Record<string, unknown>) {
-    const selected = tabId.current;
-    if (selected === null || actionInFlight.current) return false;
-    actionInFlight.current = true;
-    setBusyAction(action);
-    setError("");
+  const session: SessionView | undefined = selected === undefined
+    ? state?.sessions.findLast(s => s.internal)
+    : state?.sessions.find(s => s.internal && s.sessionId === selected);
+
+  async function run(command: Command): Promise<boolean> {
+    setBusy(command.type);
+    setError(undefined);
     try {
-      await sendToWorker({ ...message, tabId: selected, runId: session.runId });
-      await readSession(selected);
+      await send(command);
       return true;
-    } catch (problem) {
-      showError(problem);
+    } catch (reason) {
+      setError(String(reason));
       return false;
     } finally {
-      actionInFlight.current = false;
-      setBusyAction(null);
+      setBusy(undefined);
     }
   }
 
-  async function handleSend(text: string, messageId: string) {
-    if (!session.runId) {
-      if (tabId.current !== activeTabId) return false;
-      return perform("codexSend", { type: "WEBGPT_START_AGENT", goal: text });
-    }
-    if (session.codexPrompt && session.codexStatus === "awaiting_user") {
-      return perform("codexSend", { type: "WEBGPT_CODEX_ANSWER", promptId: session.codexPrompt.id, text });
-    }
-    return perform("codexSend", { type: "WEBGPT_CODEX_SEND_MESSAGE", messageId, text });
+  async function handleSend(text: string) {
+    if (!session) pendingChat.current = new Set(state?.sessions.map(s => s.sessionId));
+    const ok = await run({
+      type: session?.question ? "answer" : "chat", sessionId: session?.sessionId,
+      id: session?.question?.id, text,
+    });
+    if (!ok) pendingChat.current = null;
+    return ok;
   }
 
-  async function handleReset() {
-    if (await perform("reset", { type: "WEBGPT_RESET_SESSION" })) {
-      await refreshActive().catch(showError);
-    }
-  }
-
-  return {
-    session, activeTabId, busyAction, error,
-    status: session.codexStatus === "connecting" ? "Connecting to Chrome…" : "Codex is working…",
-    canStop: Boolean(session.codexCanInterrupt && !busyAction),
-    canReset: Boolean(session.runId && !busyAction && session.codexStatus !== "stopping"),
-    handleSend, handleReset,
-    handleStop: () => perform("stop", { type: "WEBGPT_STOP_AGENT" }),
-  };
+  return { state, session, busyAction, error: error ?? state?.error, run, select, handleSend };
 }

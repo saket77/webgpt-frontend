@@ -1,1 +1,0 @@
-../packages/page-runtime/docs/site-adapter-authoring.md

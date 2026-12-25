@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const dist = join(root, "apps", "extension-host", "dist-extension");
 const args = process.argv.slice(2);
-let output = join(root, "patchwork-chrome-extension.zip");
+let output = join(root, "webgpt-chrome-extension.zip");
 let skipBuild = false;
 for (let index = 0; index < args.length; index += 1) {
   if (args[index] === "--skip-build") skipBuild = true;

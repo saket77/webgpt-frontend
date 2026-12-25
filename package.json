@@ -5,27 +5,19 @@
     "node": ">=24.0.0"
   },
   "workspaces": [
-    "packages/*",
-    "apps/*",
+    "apps/extension-host",
     "apps/extension-host/sidepanel-app"
   ],
   "scripts": {
-    "start": "npm run cloud:service",
-    "railway:start": "node apps/webgpt-cloud-service/src/server.js",
     "build": "node scripts/build-extension.mjs",
-    "cloud:service": "node apps/webgpt-cloud-service/src/server.js",
-    "cloud:run": "node apps/browserbase-host/src/cli.js",
-    "cloud:cleanup": "node scripts/cleanup-webgpt-runs.mjs",
-    "test": "node --test",
-    "build:page-runtime": "npm run build --workspace @webgpt-mundhada/page-runtime",
-    "test:page-runtime": "npm run test --workspace @webgpt-mundhada/page-runtime",
-    "test:page-runtime:tarball": "node scripts/verify-page-runtime-tarball.mjs",
-    "pack:page-runtime": "npm pack --workspace @webgpt-mundhada/page-runtime",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "test:chrome": "npm run build && node scripts/test-chrome.mjs",
     "package:extension": "node scripts/package-extension.mjs",
     "smoke:extension": "node scripts/smoke-extension.mjs",
-    "smoke:cloud": "node apps/browserbase-host/src/cli.js --dry-run --url https://example.com --goal smoke"
+    "test:service": "npm run build && node scripts/test-service.mjs"
   },
   "devDependencies": {
-    "jsdom": "26.1.0"
+    "playwright-core": "1.61.1",
+    "ws": "8.21.3"
   }
 }

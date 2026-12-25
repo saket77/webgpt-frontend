@@ -1,16 +1,8 @@
 .DS_Store
 node_modules/
 dist/
-webgpt-mundhada-page-runtime-*.tgz
 .env
 .env.local
 .env.*.local
 apps/extension-host/dist-extension/
-apps/extension-host/.local-bench-config.json
-apps/extension-host/Chrome_extension_dist.zip
-apps/extension-host/sidepanel-app/node_modules/
-apps/extension-host/sidepanel-app/dist/
-apps/browserbase-host/.env
-apps/browserbase-host/.env.local
-.webgpt-cloud-runs/
-apps/webgpt-cloud-service/data/
+webgpt-chrome-extension.zip

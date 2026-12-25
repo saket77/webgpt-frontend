@@ -1,0 +1,66 @@
+export type Session = {
+  sessionId: string;
+  client: string;
+  internal: boolean;
+  status: 'connecting' | 'idle' | 'running' | 'awaiting_user' | 'stopped';
+};
+
+export type ChatMessage = { id: string; role: 'user' | 'assistant'; text: string };
+export type Activity = {
+  id: string;
+  afterMessage?: string;
+  at: string;
+  phase: string;
+  source: string;
+  label: string;
+};
+export type Transcript = {
+  messages: ChatMessage[];
+  activities: Activity[];
+  question?: { id: string; text: string };
+};
+export type SessionView = Session & Transcript & { tabIds: number[]; color?: string };
+export type State = {
+  slot: 'dev' | 'qa';
+  connection: 'pair' | 'connecting' | 'offline' | 'ready';
+  sessions: SessionView[];
+  error?: string;
+};
+export type Pick = {
+  type: 'pick';
+  sessionId: string;
+  client: string;
+  relayUrl: string;
+  internal?: boolean;
+};
+export type Frame =
+  | Pick
+  | { type: 'ready'; token: string; sessions: Session[] }
+  | { type: 'sessions'; sessions: Session[] }
+  | { type: 'error'; message: string; code?: string; sessionId?: string }
+  | { type: 'activity'; sessionId: string; label: string; phase: string; source: string }
+  | { type: 'message'; sessionId: string; text: string; role: 'assistant' | 'user' }
+  | { type: 'question'; sessionId: string; id: string; text: string }
+  | { type: 'pong' };
+
+export function validRelay(url: string, port: number): boolean {
+  const prefix = 'ws://127.0.0.1:' + port + '/relay/';
+  return url.startsWith(prefix) && /^[a-zA-Z0-9_-]+$/.test(url.slice(prefix.length));
+}
+
+export function record(log: Transcript, frame: Extract<Frame, {type: 'message' | 'question' | 'activity'}>) {
+  if (frame.type === 'message') {
+    log.messages.push({ id: crypto.randomUUID(), role: frame.role, text: frame.text });
+  } else if (frame.type === 'question') {
+    log.question = { id: frame.id, text: frame.text };
+  } else {
+    const afterMessage = log.messages.at(-1)?.id;
+    const prior = log.activities.findLast(entry => entry.afterMessage === afterMessage &&
+      entry.source === frame.source && entry.label === frame.label && entry.phase === 'started');
+    if (prior && frame.phase !== 'started') prior.phase = frame.phase;
+    else log.activities.push({
+      id: crypto.randomUUID(), at: new Date().toISOString(), afterMessage,
+      label: frame.label, source: frame.source, phase: frame.phase,
+    });
+  }
+}

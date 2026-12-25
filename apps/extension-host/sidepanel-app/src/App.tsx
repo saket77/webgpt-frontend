@@ -1,33 +1,112 @@
-import { Alert, AppShell, Group, Text } from "@mantine/core";
+import { Alert, AppShell, Button, Group, Modal, Paper, Stack, Text, TextInput } from "@mantine/core";
+import { useState } from "react";
 import { CodexChatPanel } from "./components/agent/CodexChatPanel";
 import { useAgentRunController } from "./controllers/useAgentRunController";
 
+const statusNames = {
+  connecting: "Waiting for approval", idle: "Connected", running: "Running",
+  awaiting_user: "Waiting for your answer", stopped: "Stopped",
+};
+
+function RunId({ id, client }: { id: string; client: string }) {
+  const [feedback, setFeedback] = useState("");
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(id);
+      setFeedback("Copied");
+    } catch {
+      setFeedback("Select the ID to copy it manually.");
+    }
+  }
+  return (
+    <div className="run-id">
+      <Group justify="space-between" wrap="nowrap">
+        <Text size="xs" fw={600}>Run ID</Text>
+        <Button size="compact-xs" variant="subtle" aria-label={"Copy run ID for " + client}
+          onClick={() => void copy()}>Copy</Button>
+      </Group>
+      <code aria-label={"Run ID for " + client}>{id}</code>
+      <Text role="status" size="xs">{feedback}</Text>
+    </div>
+  );
+}
+
 export default function App() {
-  const { session, activeTabId, busyAction, error, status, canStop, canReset,
-    handleSend, handleReset, handleStop } = useAgentRunController();
+  const { state, session, busyAction, error, run, select, handleSend } = useAgentRunController();
+  const [manager, setManager] = useState(false);
+  const [code, setCode] = useState("");
+  const ready = state?.connection === "ready";
 
   return (
     <AppShell padding={0}>
       <AppShell.Header className="app-header">
-        <Group h="100%" px="md"><Text fw={600}>Patchwork</Text></Group>
+        <Group h="100%" justify="space-between" wrap="nowrap">
+          <Text fw={650}>WebGPT <Text span size="xs">{state?.slot.toUpperCase()}</Text></Text>
+          {ready && <Button size="compact-sm" color="white" variant="subtle" onClick={() => setManager(true)}>
+            Sessions ({state.sessions.length})
+          </Button>}
+        </Group>
       </AppShell.Header>
       <AppShell.Main className="app-main">
         <div className="run-page">
           {error && <Alert color="red" role="alert">{error}</Alert>}
-          <CodexChatPanel
-            key={session.runId || "new"}
-            session={session}
-            activeTabId={activeTabId}
-            busyAction={busyAction}
-            status={status}
-            canStop={canStop}
-            canReset={canReset}
-            onSend={handleSend}
-            onReset={() => void handleReset()}
-            onStop={handleStop}
-          />
+          {ready ? (
+            <CodexChatPanel
+              key={session?.sessionId ?? "new"}
+              session={session}
+              busyAction={busyAction}
+              onSend={handleSend}
+              onReset={() => select(null)}
+              onStop={() => run({ type: "stop", sessionId: session?.sessionId })}
+            />
+          ) : (
+            <Paper p="lg" radius="xl" className="pairing-card">
+              {state?.connection === "pair" ? (
+                <form onSubmit={event => {
+                  event.preventDefault();
+                  void run({ type: "pair", code });
+                  setCode("");
+                }}>
+                  <Stack>
+                    <Text size="lg" fw={650}>Pair this Chrome profile</Text>
+                    <Text size="sm">Enter the 8-digit code shown by the local WebGPT installer or status command for {state.slot.toUpperCase()}.</Text>
+                    <TextInput label="Pairing code" value={code} autoComplete="off" inputMode="numeric"
+                      pattern="[0-9]{8}" maxLength={8} onChange={event => setCode(event.currentTarget.value.replace(/\D/g, ""))}/>
+                    <Button radius="xl" type="submit" disabled={code.length !== 8}>Pair profile</Button>
+                  </Stack>
+                </form>
+              ) : state?.connection === "offline" ? (
+                <Button onClick={() => void run({ type: "retry" })}>Reconnect</Button>
+              ) : <Text>Connecting to WebGPT…</Text>}
+            </Paper>
+          )}
         </div>
       </AppShell.Main>
+      <Modal opened={manager && ready} onClose={() => setManager(false)} title="Browser sessions" radius="lg">
+        <Stack>
+          {!state?.sessions.length && <Text size="sm">No shared tabs yet. Send a message to start a chat.</Text>}
+          {state?.sessions.map(item => (
+            <Paper key={item.sessionId} withBorder p="sm" radius="md">
+              <Text className="session-name" fw={600}><span className="group-dot" style={{ backgroundColor: item.color }} />{item.client}</Text>
+              <Text size="sm" c="dimmed">{statusNames[item.status]} · {item.tabIds.length} {item.tabIds.length === 1 ? "tab" : "tabs"} · {item.internal ? "Side panel" : "External client"}</Text>
+              {item.internal && <Text size="sm" lineClamp={1}>{item.messages[0]?.text}</Text>}
+              {!item.internal && <Text size="sm" lineClamp={1}>{item.activities.at(-1)?.label}</Text>}
+              <RunId id={item.sessionId} client={item.client} />
+              <Group gap="xs" mt="sm">
+                {item.status === "running" && <Button size="compact-sm" variant="light" color="orange" onClick={() => void run({ type: "stop", sessionId: item.sessionId })}>Stop</Button>}
+                {item.internal && <Button size="compact-sm" variant="light" onClick={() => {
+                  select(item.sessionId);
+                  setManager(false);
+                }}>Open chat</Button>}
+                <Button size="compact-sm" variant="light" color="red" onClick={() => void run({ type: "disconnect", sessionId: item.sessionId })}>
+                  Disconnect
+                </Button>
+              </Group>
+            </Paper>
+          ))}
+          <Text size="xs" c="dimmed">Drag tabs into a shared group to add them or out to remove them. Disconnect leaves your tabs open.</Text>
+        </Stack>
+      </Modal>
     </AppShell>
   );
 }

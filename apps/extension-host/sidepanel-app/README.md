@@ -1,10 +1,5 @@
-# Patchwork side panel
+# WebGPT side panel
 
-The React app shows one chat for the selected tab, progress, prompts and
-connection status. Stop interrupts the current turn. New chat resets the
-session. The service worker manages the debugger and backend connection.
+The React panel displays local pairing, active browser groups, internal chats, collapsible activity and questions. It talks only to the extension service worker through Chrome runtime messages. The worker holds the backend connection and credentials.
 
-Run `npm run build` from the frontend workspace root, then load or reload
-`apps/extension-host/dist-extension` in Chrome. A standalone Vite preview
-does not have the extension messaging APIs. Run `npm run lint` in this
-directory to check the UI source.
+From the repository root, run `npm ci`, `npm run build` and `npm run lint --workspace sidepanel-app`. Load the unpacked extension using the [setup guide](../../../README.md). The [browser checks](../../../CONTRIBUTING.md) run the built panel with Chrome APIs in a disposable headless profile.

@@ -4,7 +4,7 @@
   --wg-panel: #150c2d;
   --wg-panel-soft: #24124f;
   --wg-line: rgba(237, 230, 255, 0.22);
-  --wg-ink: #f4f1ff;
+  --wg-ink: #221e2c;
   --wg-muted: #9a98aa;
   --wg-purple: #7e14ff;
   --wg-blue: #1fb6ff;
@@ -251,4 +251,43 @@ body {
   .chat-surface {
     border-radius: 22px;
   }
+}
+
+.mantine-Text-root[data-c="dimmed"] { color: #625b72; }
+
+.group-dot {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  margin-right: 6px;
+  background: #aaa;
+}
+
+.session-name {
+  overflow-wrap: anywhere;
+}
+
+.pairing-card {
+  box-shadow: 0 16px 40px rgba(25, 0, 70, 0.17);
+}
+
+.pairing-card input {
+  font: 600 20px/1.4 ui-monospace, monospace;
+  letter-spacing: 4px;
+}
+
+.run-id {
+  margin-top: 6px;
+  padding: 5px 9px 8px;
+  border-radius: 8px;
+  background: #f6f4fa;
+  color: #423951;
+}
+
+.run-id code {
+  display: block;
+  user-select: all;
+  overflow-wrap: anywhere;
+  font: 12px/1.4 ui-monospace, monospace;
 }

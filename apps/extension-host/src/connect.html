@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Share Chrome tabs with WebGPT</title>
+  <link rel="stylesheet" href="connect.css">
+</head>
+<body>
+  <main>
+    <header><img src="icons/icon-128.png" width="32" height="32" alt=""> WebGPT</header>
+    <h1>Choose what to share</h1>
+    <p><strong id="client"></strong> can read and change signed-in pages in this group. Tabs opened by shared pages or dragged into the group are shared too. Drag a tab out to remove access.</p>
+    <form>
+      <fieldset id="tabs"><legend>Available tabs</legend></fieldset>
+      <fieldset id="groups"><legend>Share an entire group</legend></fieldset>
+      <label><input id="blank" type="radio" name="group" value="blank">Start with a blank tab</label>
+      <p role="alert" id="error"></p>
+      <footer><button type="button" id="cancel">Cancel</button><button type="submit" disabled>Share tabs</button></footer>
+    </form>
+  </main>
+  <script type="module" src="connect.js"></script>
+</body>
+</html>
