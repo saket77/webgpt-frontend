@@ -7,11 +7,6 @@ import { runCloudWebGpt } from "./runCloud.js";
 
 loadCloudEnv();
 
-const DEFAULT_EPROCURE_URL =
-  "https://eprocure.gov.in/eprocure/app?page=FrontEndLatestActiveTendersOrgwise&service=page&org=";
-const DEFAULT_EPROCURE_GOAL =
-  "Extract today's active tenders and return title, reference number, closing date, and bid opening date.";
-
 function readArgValue(args, index, name) {
   const value = args[index + 1];
   if (!value || value.startsWith("--")) {
@@ -24,15 +19,12 @@ export function parseArgs(argv = []) {
   const options = {
     url: "",
     goal: "",
-    backend: process.env.WEBGPT_BACKEND_URL || "http://localhost:3000",
-    planner: "classic",
+    planner: "codex",
     projectId: process.env.BROWSERBASE_PROJECT_ID || "",
     dryRun: false,
     json: false,
-    autoConfirm: true,
     logsDir: "",
     timeoutMs: 120000,
-    eprocure: false,
   };
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -48,11 +40,6 @@ export function parseArgs(argv = []) {
       index += 1;
     } else if (arg.startsWith("--goal=")) {
       options.goal = arg.slice("--goal=".length);
-    } else if (arg === "--backend") {
-      options.backend = readArgValue(argv, index, arg);
-      index += 1;
-    } else if (arg.startsWith("--backend=")) {
-      options.backend = arg.slice("--backend=".length);
     } else if (arg === "--planner") {
       options.planner = readArgValue(argv, index, arg);
       index += 1;
@@ -77,20 +64,11 @@ export function parseArgs(argv = []) {
       options.dryRun = true;
     } else if (arg === "--json") {
       options.json = true;
-    } else if (arg === "--no-auto-confirm") {
-      options.autoConfirm = false;
-    } else if (arg === "--eprocure") {
-      options.eprocure = true;
     } else if (arg === "--help" || arg === "-h") {
       options.help = true;
     } else {
       throw new Error(`Unknown option: ${arg}`);
     }
-  }
-
-  if (options.eprocure) {
-    options.url ||= DEFAULT_EPROCURE_URL;
-    options.goal ||= DEFAULT_EPROCURE_GOAL;
   }
 
   return options;
@@ -100,36 +78,32 @@ function printHelp() {
   console.log(`WebGPT Browserbase cloud host
 
 Usage:
-  npm run cloud:run -- --url <url> --goal <goal> [--backend <url>]
-  npm run cloud:run -- --eprocure
+  npm run cloud:run -- --url <url> --goal <goal> [--planner codex|cloud]
 
 Options:
   --url <url>           Initial page URL.
   --goal <text>         Natural-language WebGPT goal.
-  --backend <url>       WebGPT planner backend URL. Defaults to WEBGPT_BACKEND_URL or http://localhost:3000.
-  --planner <name>      classic (default) or codex (interactive, attaches via BROWSERBASE_CONNECT_URL).
+  --planner <name>      codex (interactive, default) or cloud (one turn).
   --project-id <id>     Browserbase project ID. Defaults to BROWSERBASE_PROJECT_ID.
-  --eprocure            Use the eProcure tender bench URL and goal.
   --timeout-ms <ms>     Browser navigation timeout. Defaults to 120000.
   --logs-dir <path>     Directory for JSONL cloud event logs.
   --json                Print final result as JSON.
-  --no-auto-confirm     Do not auto-confirm planner done.
   --dry-run             Validate CLI wiring without creating a Browserbase session.
 `);
 }
 
 export function validateOptions(options) {
-  if (!["classic", "codex"].includes(options.planner)) {
-    throw new Error("--planner must be classic or codex.");
+  if (!["cloud", "codex"].includes(options.planner)) {
+    throw new Error("--planner must be codex or cloud.");
   }
   if (options.planner === "codex" && options.json && !options.dryRun) {
     throw new Error("Interactive Codex uses the terminal. --json is available with --dry-run.");
   }
   if (!options.url || !String(options.url).trim()) {
-    throw new Error("Missing --url. Use --eprocure for the default bench run.");
+    throw new Error("Missing --url.");
   }
   if (!options.goal || !String(options.goal).trim()) {
-    throw new Error("Missing --goal. Use --eprocure for the default bench run.");
+    throw new Error("Missing --goal.");
   }
   if (options.planner === "codex") {
     const url = URL.parse(options.url);
@@ -173,9 +147,8 @@ async function main() {
       dryRun: true,
       url: options.url,
       goal: options.goal,
-      backend: options.backend,
-      ...(options.planner === "codex" ? { planner: "codex" }
-        : { projectId: options.projectId, autoConfirm: options.autoConfirm }),
+      planner: options.planner,
+      ...(options.planner === "cloud" && { projectId: options.projectId }),
     };
     console.log(options.json ? JSON.stringify(result, null, 2) : "Cloud smoke dry-run passed.");
     return;

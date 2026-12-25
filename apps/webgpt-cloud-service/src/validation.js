@@ -45,10 +45,8 @@ export function validateCreateCloudRunRequest(body = {}) {
     return { ok: false, error: "timeoutMs must be a positive number." };
   }
 
-  const autoConfirm =
-    body.autoConfirm === undefined ? true : body.autoConfirm;
-  if (typeof autoConfirm !== "boolean") {
-    return { ok: false, error: "autoConfirm must be a boolean." };
+  if ((body.type !== undefined && body.type !== "cloud_run") || body.templateId) {
+    return { ok: false, error: "Only cloud_run workflows are supported." };
   }
 
   return {
@@ -59,7 +57,6 @@ export function validateCreateCloudRunRequest(body = {}) {
       mode,
       execution,
       timeoutMs,
-      autoConfirm,
     },
   };
 }

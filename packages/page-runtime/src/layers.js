@@ -12,21 +12,13 @@ export const PAGE_RUNTIME_PRELUDE_SCRIPT_FILES = Object.freeze([
   "content-scripts/adapters/registry.js",
 ]);
 
-// Keep the existing extension and Browserbase aggregate composition stable.
-export const PAGE_RUNTIME_AGGREGATE_ADAPTER_SCRIPT_FILES = Object.freeze({
-  "canvas.quiz": "content-scripts/adapters/canvasQuiz.js",
-  "yelp.local": "content-scripts/adapters/yelp.js",
-  "ncm_movie_calendar.local": "content-scripts/adapters/ncmMovieCalendar.js",
-  "docusign.local": "content-scripts/adapters/docusign.js",
-  "dotloop.local": "content-scripts/adapters/dotloop.js",
-  "ashby.application": "content-scripts/adapters/ashby.js",
-  "greenhouse.application": "content-scripts/adapters/greenhouse.js",
-  "investorgain.ipo_gmp_report": "content-scripts/adapters/investorGainIpo.js",
-  "eprocure.latest_active_tenders": "content-scripts/adapters/eprocure.js",
-});
+// Browser hosts start with generic layers and load each approved tool on demand.
+// The plugin reads this inventory to compute the same identity as Chrome and CDP.
+export const PAGE_RUNTIME_AGGREGATE_ADAPTER_SCRIPT_FILES = Object.freeze({});
 
 export const PAGE_RUNTIME_ADAPTER_SCRIPT_FILES = Object.freeze({
-  ...PAGE_RUNTIME_AGGREGATE_ADAPTER_SCRIPT_FILES,
+  "ashby.application": "content-scripts/adapters/ashby.js",
+  "greenhouse.application": "content-scripts/adapters/greenhouse.js",
   "whatsapp.web": "content-scripts/adapters/whatsapp.js",
 });
 
@@ -46,7 +38,6 @@ export const PAGE_RUNTIME_TAIL_SCRIPT_FILES = Object.freeze([
   "content-scripts/runner/trace.js",
   "content-scripts/runner/collectionExtractor.js",
   "content-scripts/runner/actions.js",
-  "content-scripts/runner/replayRunner.js",
   "content-scripts/runner.js",
 ]);
 

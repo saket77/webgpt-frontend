@@ -3,7 +3,6 @@ import type { CodexActivity } from "../../controllers/useAgentRunController";
 const sourceNames: Record<CodexActivity["source"], string> = {
   codex: "Codex",
   chrome: "Chrome",
-  projection: "WebGPT backend",
   pomerado: "Pomerado",
   verification: "Verification",
 };
@@ -18,8 +17,7 @@ const phaseNames: Record<CodexActivity["phase"], string> = {
 
 const toolLabels = new Map([
   ["Call webgpt.inspect_browser", "Inspect the browser"],
-  ["Call webgpt.observe", "Read the page"],
-  ["Call webgpt.run_actions", "Run browser actions"],
+  ["Call webgpt.invoke_site_tool", "Run reviewed site tool"],
   ["Call webgpt.browser_js", "Work in the browser"],
   ["Call webgpt.mint", "Teach Pomerado the workflow"],
   ["Call webgpt.verify_adapter", "Verify the adapter"],

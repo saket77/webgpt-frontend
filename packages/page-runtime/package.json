@@ -13,6 +13,8 @@
   "exports": {
     ".": "./src/manifest.js",
     "./browser-session": "./src/browser-session.js",
+    "./host-stage-cdp": "./src/host-stage-cdp.js",
+    "./host-stage-parser": "./dist/host-stage-parser.mjs",
     "./catalog": "./src/catalog.js",
     "./layers": "./src/layers.js",
     "./node": "./src/node.js",

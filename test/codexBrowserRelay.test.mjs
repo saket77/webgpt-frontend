@@ -1,12 +1,9 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { setImmediate, setTimeout } from "node:timers/promises";
 import test from "node:test";
-import { reviewedToolSha256 } from "@webgpt-mundhada/page-runtime/browser-session";
 import {
   codexBrowserSocketUrl,
   interruptCodexTurn,
-  preloadHostedRegistry,
   registerCodexBrowserHandlers,
   resetCodexBrowserRun,
   restoreCodexBrowserSession,
@@ -14,7 +11,6 @@ import {
   startCodexBrowserRun,
   stopCodexBrowserRun,
 } from "../apps/extension-host/src/background/runtime/codexBrowser.js";
-import { chromeRuntimeIdentity, runtimeIdentity } from "../apps/extension-host/src/background/runtime/codexPageRuntime.js";
 import { DEFAULT_API_BASE_URL, STORAGE_KEY } from "../apps/extension-host/src/background/config.js";
 import { getEmptySession, getSession, replaceSession } from "../apps/extension-host/src/background/state/sessionStore.js";
 
@@ -148,40 +144,16 @@ function simulateChrome(t, { evaluate, registryGrant, resolveRegistry, socketCre
   return { tabId, frame, calls, notifications, chromeApi, FakeWebSocket, admission, registry, preload };
 }
 
-test("Codex uses same-origin WSS for the configured hosted service and adjacent ports on loopback", () => {
+test("Patchwork uses adjacent loopback ports only", () => {
+  assert.equal(codexBrowserSocketUrl(DEFAULT_API_BASE_URL), "ws://127.0.0.1:4381/codex-browser");
   assert.equal(codexBrowserSocketUrl("http://localhost:3000"), "ws://127.0.0.1:3001/codex-browser");
-  assert.equal(codexBrowserSocketUrl("http://127.0.0.1:3110"), "ws://127.0.0.1:3111/codex-browser");
   assert.equal(codexBrowserSocketUrl("http://127.0.0.1:65535"), null);
   assert.equal(codexBrowserSocketUrl("https://planner.example.test"), null);
   assert.equal(codexBrowserSocketUrl("http://localhost:3000/backend"), null);
-  assert.equal(codexBrowserSocketUrl(DEFAULT_API_BASE_URL),
-    "wss://webgpt-backend-production.up.railway.app/codex-browser");
-  assert.equal(codexBrowserSocketUrl(DEFAULT_API_BASE_URL + "/other"), null);
-  assert.equal(codexBrowserSocketUrl(DEFAULT_API_BASE_URL + ".example.test"), null);
 });
 
 const localBackendUrl = "http://localhost:3000";
 const registryGrant = { registryUrl: "/adapter-registry/resolve", credential: "b".repeat(64) };
-const registryCandidateSource = `(() => {
-  window.WebGPTContentAdapters.register({
-    id: "example.results", provides: { "results.read": "read_results" },
-    match() { return true; }, enhanceState({ state }) { return state; },
-    provideTools() { return [{ schema: { name: "read_results" }, execution: { realm: "page", effect: "read" } }]; }
-  });
-  window.WebGPTConnectorTools.register("read_results", () => ({ ok: true }));
-})();`;
-const reviewedTool = {
-  name: "read_results", description: "Read the results", effect: "read", inputSchema: { type: "object" },
-  checks: [{ kind: "visible", selector: "#results", fieldKey: "results" }],
-};
-const registrySourceSha = createHash("sha256").update(registryCandidateSource).digest("hex");
-const registryCandidate = {
-  ...chromeRuntimeIdentity, origin: "https://example.test", pathPrefix: "/demo", adapterId: "example.results",
-  requiredToolName: "read_results", requiredCapability: "results.read", allowedTools: ["read_results"],
-  allowedEffects: ["read"], reviewedTool, reviewedToolSha256: await reviewedToolSha256(registrySourceSha, reviewedTool),
-  source: registryCandidateSource, sha256: registrySourceSha, draftId: "draft_a0f3e145-f487-40f0-9ba3-962261cd65a5",
-};
-
 async function until(condition) {
   for (let attempt = 0; attempt < 100; attempt += 1) {
     if (await condition()) return;
@@ -190,140 +162,24 @@ async function until(condition) {
   assert.fail("The expected Chrome startup transition did not occur.");
 }
 
-test("hosted startup preloads metadata without attaching, then uses scoped registry resolution and typed browser commands", async t => {
-  const socketCredential = "a".repeat(64);
-  const { tabId, frame, calls, FakeWebSocket, admission, registry, preload } = simulateChrome(t, {
-    socketCredential, registryGrant,
-    resolveRegistry: () => Response.json({ ok: true, adapters: [registryCandidate] }),
-  });
-  frame.url += "?session=private#private";
-  await preloadHostedRegistry();
-  assert.equal(preload[0].url, DEFAULT_API_BASE_URL + "/adapter-registry/preload");
-  assert.equal(preload[0].options.headers.authorization, undefined);
-  assert.equal(preload[0].body.browserContext.url, "https://example.test/demo");
-  assert.match(preload[0].body.profileId, /^[a-f0-9]{64}$/u);
-  assert.deepEqual(calls, []);
-
-  await startCodexBrowserRun(tabId, "Read the results", DEFAULT_API_BASE_URL);
+test("ordinary startup and binding use no adapter or renderer, and screenshots are explicit", async t => {
+  const { tabId, frame, calls, FakeWebSocket, registry, preload } = simulateChrome(t, { registryGrant });
+  await startCodexBrowserRun(tabId, "Read this tab", localBackendUrl);
   await until(() => FakeWebSocket.last);
   const socket = FakeWebSocket.last;
   socket.open();
-  await until(() => socket.sent.length);
-  assert.equal(admission[0].request.browserContext.profileId, preload[0].body.profileId);
-  assert.equal(registry[0].body.browserContext.url, frame.url);
-  assert.equal(socket.url, "wss://webgpt-backend-production.up.railway.app/codex-browser");
-  assert.equal(socket.sent[0].socketCredential, socketCredential);
-  assert.deepEqual(socket.sent[0].preparedAdapters, [{ draftId: registryCandidate.draftId, sha256: registryCandidate.sha256,
-    reviewedToolSha256: registryCandidate.reviewedToolSha256 }]);
-  const browserCommandCount = calls.length;
-  socket.receive({ type: "cdp", id: 1, method: "Runtime.evaluate", params: { expression: "1" } });
-  await until(() => socket.sent.length > 1);
-  assert.deepEqual(socket.sent[1], { type: "cdp_result", id: 1, error: "This browser operation requires the WebGPT host.", dispatched: false });
-  assert.equal(calls.length, browserCommandCount);
-
-  socket.receive({ type: "host", id: 2, method: "verify_candidate", params: {} });
-  await until(() => socket.sent.some(message => message.id === 2));
-  assert.deepEqual(socket.sent.find(message => message.id === 2), {
-    type: "host_result", id: 2, errorCode: "ADAPTER_PREVIEW_SCOPE_MISMATCH",
-    error: "The reviewed candidate does not match the approved mint scope.",
-  });
-  assert.equal(calls.length, browserCommandCount);
-});
-
-test("hosted Chrome checks the connection grant before attaching", async t => {
-  const { tabId, calls, FakeWebSocket } = simulateChrome(t);
-  await assert.rejects(startCodexBrowserRun(tabId, "Read results", DEFAULT_API_BASE_URL), /did not admit/);
-  assert.deepEqual(calls, []);
-  assert.equal(FakeWebSocket.last, undefined);
-});
-
-test("hosted startup queries the registry when Chrome has no web document", async t => {
-  const { frame, calls, preload } = simulateChrome(t);
-  frame.url = "chrome://newtab/";
-  await preloadHostedRegistry();
-  assert.equal(preload.length, 1);
-  assert.equal(preload[0].body.browserContext, undefined);
-  assert.deepEqual(preload[0].body.runtimeIdentity, chromeRuntimeIdentity);
-  assert.deepEqual(calls, []);
-});
-
-test("Chrome mounts the admitted registry bundle before opening Codex and sends only exact references", async t => {
-  for (const adapters of [[registryCandidate], []]) {
-    await t.test(adapters.length ? "with a saved adapter" : "with an empty registry", async context => {
-      const { tabId, frame, calls, FakeWebSocket, admission, registry } = simulateChrome(context, {
-        registryGrant, resolveRegistry: () => Response.json({ ok: true, adapters }),
-      });
-      await startCodexBrowserRun(tabId, "Read the results", localBackendUrl);
-      await until(() => FakeWebSocket.last);
-      assert.deepEqual(registry.map(({ url, body }) => ({ url, body })), [{
-        url: localBackendUrl + registryGrant.registryUrl,
-        body: { host: "chrome", browserContext: { tabId, documentId: frame.documentId, url: frame.url,
-          runtimeIdentity: admission[0].request.browserContext.runtimeIdentity } },
-      }]);
-      assert.equal(registry[0].options.headers.authorization, `Bearer ${registryGrant.credential}`);
-      const methods = calls.map(([method]) => method);
-      assert.ok(methods.indexOf("attach") < methods.indexOf("registry"));
-      assert.equal(methods.at(-1), "socket");
-      assert.equal(calls.some(([method]) => method === "Runtime.evaluate"), false);
-
-      const socket = FakeWebSocket.last;
-      socket.open();
-      await until(() => socket.sent.length);
-      assert.deepEqual(socket.sent[0].preparedAdapters, adapters.map(({ draftId, sha256, reviewedToolSha256 }) =>
-        ({ draftId, sha256, reviewedToolSha256 })));
-      assert.doesNotMatch(JSON.stringify(socket.sent[0]), new RegExp(registryGrant.credential, "u"));
-    });
-  }
-});
-
-test("Chrome startup detaches without opening Codex when registry startup fails or is interrupted", async t => {
-  await t.test("foreign registry origin", async context => {
-    const { tabId, calls, FakeWebSocket, registry } = simulateChrome(context, {
-      registryGrant: { ...registryGrant, registryUrl: "https://other.test/adapter-registry/resolve" },
-    });
-    await startCodexBrowserRun(tabId, "Read the results", localBackendUrl);
-    await until(async () => (await getSession(tabId)).codexStatus === "failed");
-    assert.equal(registry.length, 0);
-    assert.equal(FakeWebSocket.last, undefined);
-    assert.deepEqual(calls.at(-1), ["detach", { tabId }]);
-  });
-
-  await t.test("reviewed metadata mismatches", async context => {
-    const { tabId, calls, FakeWebSocket } = simulateChrome(context, {
-      registryGrant, resolveRegistry: () => Response.json({ ok: true, adapters: [
-        { ...registryCandidate, reviewedToolSha256: "0".repeat(64) },
-      ] }),
-    });
-    await startCodexBrowserRun(tabId, "Read the results", localBackendUrl);
-    await until(async () => (await getSession(tabId)).codexStatus === "failed");
-    assert.equal(FakeWebSocket.last, undefined);
-    assert.equal(calls.some(([method]) => method === "Runtime.evaluate"), false);
-    assert.deepEqual(calls.at(-1), ["detach", { tabId }]);
-  });
-
-  for (const interruption of ["Stop", "same-document navigation"]) {
-    await t.test(interruption, async context => {
-      const response = Promise.withResolvers();
-      const { tabId, frame, calls, chromeApi, FakeWebSocket, registry } = simulateChrome(context, {
-        registryGrant, resolveRegistry: () => response.promise,
-      });
-      await startCodexBrowserRun(tabId, "Read the results", localBackendUrl);
-      await until(() => registry.length);
-      if (interruption === "Stop") {
-        assert.equal((await stopCodexBrowserRun(tabId)).codexStatus, "stopped");
-      } else {
-        frame.url = "https://example.test/demo/next";
-        chromeApi.webNavigation.onHistoryStateUpdated.fire({ tabId, frameId: 0, ...frame });
-        await until(async () => (await getSession(tabId)).codexStatus === "failed");
-      }
-      assert.ok(registry[0].options.signal.aborted);
-      response.resolve(Response.json({ ok: true, adapters: [registryCandidate] }));
-      await setImmediate();
-      assert.equal(FakeWebSocket.last, undefined);
-      assert.equal(calls.some(([method]) => method === "Runtime.evaluate"), false);
-      assert.deepEqual(calls.at(-1), ["detach", { tabId }]);
-    });
-  }
+  await until(() => socket.sent.some(message => message.type === "start"));
+  assert.equal(socket.sent[0].preparedAdapters, undefined);
+  assert.deepEqual(registry, []);
+  assert.deepEqual(preload, []);
+  const binding = await hostReceipt(socket, 1, "read_binding");
+  assert.deepEqual(binding.result.binding, { tabId, documentId: frame.documentId, url: frame.url });
+  assert.deepEqual(calls.filter(([method]) => /Runtime|captureScreenshot/.test(method)), []);
+  assert.match((await hostReceipt(socket, 2, "observe")).error, /Unsupported Chrome/);
+  assert.match((await hostReceipt(socket, 3, "run_actions")).error, /Unsupported Chrome/);
+  assert.deepEqual(calls.filter(([method]) => /Runtime|captureScreenshot/.test(method)), []);
+  await hostReceipt(socket, 4, "capture_screenshot");
+  assert.equal(calls.filter(([method]) => method === "Page.captureScreenshot").length, 1);
 });
 
 test("Codex persists structured activity, correlates phases and retains text-only updates", async t => {
@@ -697,15 +553,15 @@ test("A connected read-only pause allows inspection and follow-ups while fencing
   // An ordinary turn status does not unlock the write fence.
   socket.receive({ type: "run", status: "idle" });
   for (const [id, method] of [[1, "Input.dispatchMouseEvent"], [2, "Runtime.evaluate"], [3, "Runtime.callFunctionOn"],
-    [9, "Input.dispatchKeyEvent"]]) {
+    [9, "Input.dispatchKeyEvent"], [10, "Input.insertText"]]) {
     socket.receive({ type: "cdp", id, method });
   }
   socket.receive({ type: "host", id: 4, method: "verify_candidate" });
-  socket.receive({ type: "host", id: 5, method: "run_actions" });
+  socket.receive({ type: "host", id: 5, method: "run_reviewed_tool" });
   socket.receive({ type: "cdp", id: 6, method: "Page.captureScreenshot" });
   await setImmediate();
   assert.equal((await getSession(tabId)).codexWritePaused, true);
-  for (const id of [1, 2, 3, 4, 5, 9]) {
+  for (const id of [1, 2, 3, 4, 5, 9, 10]) {
     const receipt = socket.sent.find(message => message.id === id);
     assert.match(receipt?.error, /read-only mode/);
     if (receipt.type === "cdp_result") assert.equal(receipt.dispatched, false);
@@ -725,6 +581,20 @@ test("A connected read-only pause allows inspection and follow-ups while fencing
   await setImmediate();
   assert.deepEqual(socket.sent.find(message => message.id === 7)?.result, {});
   assert.deepEqual(calls.find(([method]) => method === "Input.dispatchKeyEvent"), ["Input.dispatchKeyEvent", { tabId }, key]);
+
+  const nativeText = { text: "Fixture draft" };
+  socket.receive({ type: "cdp", id: 11, method: "Input.insertText", params: nativeText });
+  socket.receive({ type: "cdp", id: 12, method: "Input.insertText", params: { text: "x".repeat(12_001) } });
+  socket.receive({ type: "cdp", id: 13, method: "Input.insertText", params: { ...nativeText, frameId: "other" } });
+  await setImmediate();
+  assert.deepEqual(socket.sent.find(message => message.id === 11)?.result, {});
+  for (const id of [12, 13]) {
+    const receipt = socket.sent.find(message => message.id === id);
+    assert.match(receipt.error, /bounded text value/);
+    assert.equal(receipt.dispatched, false);
+  }
+  assert.deepEqual(calls.filter(([method]) => method === "Input.insertText"),
+    [["Input.insertText", { tabId }, nativeText]]);
   await stopCodexBrowserRun(tabId);
   assert.equal(socket.sent.at(-1)?.type, "stop");
   assert.equal((await getSession(tabId)).codexStatus, "stopped");
@@ -803,6 +673,30 @@ async function hostReceipt(socket, id, method, params) {
   assert.fail(`No host receipt for ${method}`);
 }
 
+test("Chrome reports a busy inspection separately from a rejected inspection request", async t => {
+  const evaluation = Promise.withResolvers();
+  const { tabId, calls, FakeWebSocket } = simulateChrome(t, { evaluate: () => evaluation.promise });
+  await startCodexBrowserRun(tabId, "Inspect a fixture", localBackendUrl);
+  await until(() => FakeWebSocket.last);
+  const socket = FakeWebSocket.last;
+  socket.open();
+  await until(() => socket.sent.some(message => message.type === "start"));
+
+  socket.receive({ type: "host", id: 1, method: "inspect_document", params: { query: "Record" } });
+  try {
+    await until(() => calls.some(([method]) => method === "Runtime.evaluate"));
+    const busy = await hostReceipt(socket, 2, "inspect_document", { query: "Record" });
+    assert.equal(busy.errorCode, "BROWSER_INSPECTION_BUSY");
+  } finally {
+    evaluation.resolve({ elements: [] });
+  }
+  await until(() => socket.sent.some(message => message.type === "host_result" && message.id === 1 && message.result));
+  const malformed = await hostReceipt(socket, 3, "inspect_document", null);
+  assert.equal(malformed.errorCode, "BROWSER_INSPECTION_INVALID_REQUEST");
+  const mixed = await hostReceipt(socket, 4, "inspect_document", { selector: "main", accessibility: true });
+  assert.equal(mixed.errorCode, "BROWSER_INSPECTION_MIXED_OPTIONS");
+});
+
 test("Chrome resets browser JavaScript contexts on the same binding and preserves inspection errors", async t => {
   const { tabId, frame, calls, FakeWebSocket } = simulateChrome(t);
   await startCodexBrowserRun(tabId, "Inspect and reconnect", "http://localhost:3000");
@@ -821,190 +715,4 @@ test("Chrome resets browser JavaScript contexts on the same binding and preserve
     params: { frameId: "page-frame", worldName: "__playwright_utility_world_second" } });
   await until(() => socket.sent.find(({ id, result }) => id === 4 && result?.executionContextId));
   await stopCodexBrowserRun(tabId);
-});
-
-test("Scoped teaching carries the Chrome binding across full and same-document navigation", async t => {
-  const origin = "https://example.test";
-  const startUrl = origin + "/demo";
-  const formUrl = origin + "/form";
-  const resultUrl = origin + "/result";
-  const nextUrl = origin + "/complete";
-  let navigationCount = 0;
-  const { tabId, calls, chromeApi, FakeWebSocket } = simulateChrome(t, {
-    evaluate({ params, target, frame }) {
-      const script = params.expression;
-      if (script.includes("WebGPTExtractState")) {
-        return { url: frame.url, title: "Demo", platform: "browser",
-          controls: [{ id: "c_next", label: "Continue", selector: "#continue", tag: "a", type: "link" }],
-          connectorTools: [] };
-      }
-      if (script.includes("function dispatchNavigation")) {
-        navigationCount += 1;
-        const event = { tabId: target.tabId, frameId: 0, url: [formUrl, resultUrl, nextUrl][navigationCount - 1] };
-        if (navigationCount === 1) {
-          chromeApi.webNavigation.onBeforeNavigate.fire(event);
-          frame.documentId = "chrome-document-2";
-          frame.frameId = "page-frame-2";
-          frame.url = event.url;
-          chromeApi.webNavigation.onCommitted.fire({ ...event, documentId: frame.documentId });
-        } else if (navigationCount === 2) {
-          frame.url = event.url;
-          chromeApi.webNavigation.onHistoryStateUpdated.fire({ ...event, documentId: frame.documentId });
-        } else {
-          chromeApi.webNavigation.onBeforeNavigate.fire(event);
-          chromeApi.webNavigation.onCommitted.fire({ ...event, url: "https://offscope.test/" });
-        }
-        return { ok: true, results: [{ action: { type: "click", targetId: "c_next" }, result: { ok: true } }] };
-      }
-      return { href: frame.url === startUrl ? formUrl : frame.url === formUrl ? resultUrl : nextUrl,
-        external: false, exactVisibleAnchor: true };
-    },
-  });
-  await startCodexBrowserRun(tabId, "Learn this multi-page workflow", "http://localhost:3000");
-  await setImmediate();
-  const socket = FakeWebSocket.last;
-  socket.open();
-  socket.receive({ type: "run", status: "running" });
-  await setImmediate();
-  const initial = await hostReceipt(socket, 1, "observe", {});
-  assert.equal(initial.error, undefined);
-  assert.equal(initial.result.binding.url, startUrl);
-  const move = (id, from, fromPathPrefix, toPathPrefix) => hostReceipt(socket, id, "run_actions", {
-    observationId: from.observationId,
-    actions: [{ type: "click", targetId: "c_next", expectNavigation: true }],
-    navigation: { origin, transitions: [{ fromPathPrefix, toPathPrefix }],
-      from: { url: from.url, documentId: from.documentId, observationId: from.observationId } },
-  });
-  const full = await move(2, initial.result.binding, "/demo", "/form");
-  assert.equal(full.error, undefined);
-  assert.deepEqual(full.result.navigation.to, { url: formUrl, documentId: "chrome-document-2" });
-  assert.equal(full.result.binding.documentId, "chrome-document-2");
-  assert.equal(full.result.target.url, formUrl);
-  const stale = await move(3, initial.result.binding, "/demo", "/form");
-  assert.ok(stale.error);
-  assert.equal(navigationCount, 1);
-  const same = await move(4, full.result.binding, "/form", "/result");
-  assert.equal(same.error, undefined);
-  assert.deepEqual(same.result.navigation.to, { url: resultUrl, documentId: "chrome-document-2" });
-  assert.equal(same.result.binding.url, resultUrl);
-  assert.equal(same.result.target, undefined);
-  assert.equal(navigationCount, 2);
-  assert.equal(calls.filter(([method]) => method === "attach").length, 1);
-  assert.equal(socket.sent.filter(({ type }) => type === "end").length, 0);
-
-  const from = same.result.binding;
-  socket.receive({ type: "host", id: 5, method: "run_actions", params: {
-    observationId: from.observationId,
-    actions: [{ type: "click", targetId: "c_next", expectNavigation: true }],
-    navigation: { origin, transitions: [{ fromPathPrefix: "/result", toPathPrefix: "/complete" }],
-      from: { url: from.url, documentId: from.documentId, observationId: from.observationId } },
-  } });
-  await setImmediate();
-  assert.deepEqual(socket.sent.at(-1), { type: "end", reason: "document_changed" });
-  assert.equal((await getSession(tabId)).codexStatus, "failed");
-});
-
-test("Teaching follows the live same-origin landing and keeps the Chrome chat after projection fails", async t => {
-  const origin = "https://example.test";
-  const entryUrl = origin + "/demo";
-  const landingUrl = origin + "/discovery";
-  const sectionUrl = landingUrl + "?section=details";
-  let navigationCount = 0;
-  let failProjection = false;
-  const { tabId, calls, FakeWebSocket } = simulateChrome(t, {
-    evaluate({ params, target, frame, chromeApi }) {
-      const script = params.expression;
-      if (script.includes("WebGPTExtractState")) {
-        if (failProjection) {
-          failProjection = false;
-          throw new Error("Fixture extraction is temporarily unavailable.");
-        }
-        return { url: frame.url, title: "Demo", platform: "browser",
-          controls: [{ id: "c_next", label: "Continue", selector: "#continue", tag: "a", type: "link" }],
-          connectorTools: [] };
-      }
-      if (script.includes("function dispatchNavigation")) {
-        navigationCount += 1;
-        const event = { tabId: target.tabId, frameId: 0 };
-        if (navigationCount === 3) {
-          assert.match(script, /"type":"goto"/u);
-          chromeApi.webNavigation.onBeforeNavigate.fire({ ...event, url: entryUrl });
-          frame.documentId = "chrome-document-3";
-          frame.frameId = "page-frame-3";
-          frame.url = entryUrl;
-          chromeApi.webNavigation.onCommitted.fire({ ...event, url: entryUrl, documentId: frame.documentId });
-          failProjection = true;
-          return { ok: true, results: [{ action: { type: "goto" }, result: { ok: true } }] };
-        }
-        assert.match(script, /"mode":"exploration"/u);
-        if (navigationCount === 1) {
-          chromeApi.webNavigation.onBeforeNavigate.fire({ ...event, url: origin + "/redirect" });
-          frame.documentId = "chrome-document-2";
-          frame.frameId = "page-frame-2";
-          frame.url = landingUrl;
-          chromeApi.webNavigation.onCommitted.fire({ ...event, url: frame.url, documentId: frame.documentId });
-          failProjection = true;
-          throw new Error("Execution context was destroyed.");
-        } else {
-          frame.url = sectionUrl;
-          chromeApi.webNavigation.onHistoryStateUpdated.fire({ ...event, url: frame.url, documentId: frame.documentId });
-        }
-        return { ok: true, results: [{ action: { type: "click", targetId: "c_next" }, result: { ok: true } }] };
-      }
-    },
-  });
-  const { runId } = await startCodexBrowserRun(tabId, "Learn this multi-page workflow", localBackendUrl);
-  await until(() => FakeWebSocket.last);
-  const socket = FakeWebSocket.last;
-  socket.open();
-  socket.receive({ type: "run", status: "running" });
-  const initial = await hostReceipt(socket, 1, "observe", { teaching: true });
-  const move = (id, { url, documentId, observationId }, from = { url, documentId, observationId }) =>
-    hostReceipt(socket, id, "run_actions", {
-      teaching: true, observationId, actions: [{ type: "click", targetId: "c_next", expectNavigation: true }],
-      navigation: { mode: "exploration", origin, from },
-    });
-  const before = initial.result.binding;
-  const denied = await move(2, before, { ...before, url: origin + "/stale" });
-  assert.match(denied.error, /current observed click/u);
-  assert.equal(navigationCount, 0);
-
-  const observed = await hostReceipt(socket, 3, "observe", { teaching: true });
-  const full = await move(4, observed.result.binding);
-  const landing = { url: landingUrl, documentId: "chrome-document-2" };
-  assert.equal(full.error, undefined);
-  assert.equal(full.result.execution.ok, true);
-  assert.equal(full.uncertain, undefined);
-  assert.equal(full.result.state, undefined);
-  assert.deepEqual(full.result.projection, { status: "failed" });
-  assert.deepEqual(full.result.navigation.to, landing);
-  assert.deepEqual(full.result.binding, { tabId, ...landing });
-  assert.equal(full.result.target.url, landingUrl);
-  assert.match((await move(5, observed.result.binding)).error, /fresh observation/u);
-
-  const recovered = await hostReceipt(socket, 6, "observe", { teaching: true });
-  assert.equal(recovered.result.binding.url, landingUrl);
-  const same = await move(7, recovered.result.binding);
-  assert.equal(same.error, undefined);
-  assert.deepEqual(same.result.navigation.to, { ...landing, url: sectionUrl });
-  assert.equal(same.result.binding.url, sectionUrl);
-  assert.equal(same.result.target, undefined);
-
-  const returned = await hostReceipt(socket, 8, "run_actions", {
-    teaching: true, observationId: same.result.binding.observationId, actions: [{ type: "goto", url: entryUrl }],
-    navigation: { origin, from: same.result.binding, transitions: [{ fromUrl: sectionUrl, toUrl: entryUrl }] },
-  });
-  assert.equal(returned.error, undefined);
-  assert.equal(returned.result.execution.ok, true);
-  assert.deepEqual(returned.result.projection, { status: "failed" });
-  assert.deepEqual(returned.result.binding, { tabId, url: entryUrl, documentId: "chrome-document-3" });
-  assert.equal(navigationCount, 3);
-  assert.equal(calls.filter(([method]) => method === "attach").length, 1);
-  assert.equal(calls.some(([method]) => method === "detach"), false);
-  assert.equal(socket.sent.some(({ type }) => type === "end"), false);
-
-  socket.receive({ type: "run", status: "idle" });
-  await until(async () => (await getSession(tabId)).codexStatus === "idle");
-  await sendCodexChat(tabId, runId, { messageId: "next", text: "Keep exploring from here" });
-  assert.deepEqual(socket.sent.at(-1), { type: "message", messageId: "next", text: "Keep exploring from here" });
 });

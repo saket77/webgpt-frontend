@@ -2,21 +2,11 @@
   const ns = (globalThis.WebGPTRunnerModules =
     globalThis.WebGPTRunnerModules || {});
 
-  function buildReplayTarget(kind, snapshot) {
-    if (!kind || !snapshot) return null;
-
-    return {
-      kind,
-      snapshot,
-    };
-  }
-
   function buildResolvedControlTrace(
     actionType,
     action,
     control,
     resolved,
-    replayTarget = null,
   ) {
     return {
       actionType,
@@ -24,8 +14,6 @@
       strategyUsed: resolved.strategyUsed,
       strategiesTried: resolved.strategiesTried,
       controlSnapshot: control,
-      replayTarget:
-        replayTarget || buildReplayTarget("control", control) || null,
     };
   }
 
@@ -36,7 +24,6 @@
     resolved = null,
     targetEl = null,
     source = "",
-    replayTarget = null,
   }) {
     const base = {
       actionType: "scroll",
@@ -46,13 +33,6 @@
       controlSnapshot: control || null,
       scrollableContainerSnapshot: scrollableContainer || null,
       scrollTargetSource: source || "",
-      replayTarget:
-        replayTarget ||
-        (scrollableContainer
-          ? buildReplayTarget("scrollable-container", scrollableContainer)
-          : control
-            ? buildReplayTarget("control", control)
-            : null),
     };
 
     if (scrollableContainer) {
@@ -118,19 +98,6 @@
       controlSnapshots,
       scrollableContainerSnapshot,
       extractedCount: Number(extractionBatch?.extractedCount || 0),
-      replayTarget:
-        controlSnapshots.length || scrollableContainerSnapshot
-          ? buildReplayTarget("extract-targets", {
-              frameId: Number.isInteger(action?.frameId) ? action.frameId : 0,
-              targetId: action?.targetId || "",
-              context:
-                action?.context && typeof action.context === "object"
-                  ? { ...action.context }
-                  : null,
-              controlSnapshots,
-              scrollableContainerSnapshot,
-            })
-          : null,
     };
   }
 
@@ -142,16 +109,10 @@
       strategyUsed: "direct-navigation",
       strategiesTried: ["direct-navigation"],
       controlSnapshot: null,
-      replayTarget: action?.url
-        ? buildReplayTarget("goto", {
-            url: String(action.url),
-          })
-        : null,
     };
   }
 
   ns.trace = {
-    buildReplayTarget,
     buildResolvedControlTrace,
     buildScrollTrace,
     buildExtractTrace,

@@ -7,7 +7,6 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { PAGE_RUNTIME_IDENTITY_VERSION } from "../packages/page-runtime/src/catalog.js";
-import { PAGE_RUNTIME_SCRIPT_FILES } from "../packages/page-runtime/src/manifest.js";
 import {
   PAGE_RUNTIME_AGGREGATE_ADAPTER_SCRIPT_FILES,
   PAGE_RUNTIME_PRELUDE_SCRIPT_FILES,
@@ -18,9 +17,16 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."
 const extensionRoot = path.join(repoRoot, "apps", "extension-host");
 const distDir = path.join(extensionRoot, "dist-extension");
 const resolveExtensionModule = createRequire(path.join(extensionRoot, "package.json"));
-const browserSessionModules = ["browser-session.js", "reviewed-tool.js", "reviewed-tool-page.js", "workflow-frame-driver.js"];
-const browserSessionSpecifier = "@webgpt-mundhada/page-runtime/browser-session";
-const localBenchModule = "background/settings/localBenchConfig.js";
+const browserSessionModules = [
+  "browser-session.js", "host-stage.js", "host-stage-cdp.js", "reviewed-tool.js", "reviewed-tool-page.js", "workflow-frame-driver.js",
+];
+const compatibilityScripts = [
+  ...PAGE_RUNTIME_PRELUDE_SCRIPT_FILES,
+  ...Object.values(PAGE_RUNTIME_AGGREGATE_ADAPTER_SCRIPT_FILES),
+  ...PAGE_RUNTIME_TAIL_SCRIPT_FILES,
+];
+const runtimeImports = ["browser-session", "host-stage-cdp"].map(name =>
+  [`@webgpt-mundhada/page-runtime/${name}`, `../page-runtime/${name}.js`]);
 
 function run(command, args, options = {}) {
   const result = spawnSync(command, args, {
@@ -91,18 +97,6 @@ async function main() {
   copyFile(path.join(acornDist, "acorn.mjs"), path.join(distDir, "background", "vendor", "acorn.mjs"));
   copyFile(path.join(acornDist, "..", "LICENSE"), path.join(distDir, "background", "vendor", "acorn-LICENSE"));
 
-  copyFiltered(
-    path.join(repoRoot, "packages", "controller-core", "src"),
-    path.join(distDir, "background", "controller-core"),
-  );
-  copyFiltered(
-    path.join(repoRoot, "packages", "planner-http-adapter", "src"),
-    path.join(distDir, "background", "planner-http-adapter"),
-  );
-  copyFile(
-    path.join(repoRoot, "packages", "page-runtime", "src", "manifest.js"),
-    path.join(distDir, "background", "page-runtime", "manifest.js"),
-  );
   copyFile(
     path.join(repoRoot, "packages", "page-runtime", "src", "layers.js"),
     path.join(distDir, "background", "page-runtime", "layers.js"),
@@ -116,36 +110,24 @@ async function main() {
   const runtimeDir = "background/runtime";
   for (const file of fs.readdirSync(path.join(distDir, runtimeDir)).filter(file => file.endsWith(".js"))) {
     const relative = path.join(runtimeDir, file);
-    if (fs.readFileSync(path.join(distDir, relative), "utf8").includes(browserSessionSpecifier)) {
-      rewriteDistImport(relative, [[browserSessionSpecifier, "../page-runtime/browser-session.js"]]);
-    }
+    const source = fs.readFileSync(path.join(distDir, relative), "utf8");
+    if (runtimeImports.some(([specifier]) => source.includes(specifier))) rewriteDistImport(relative, runtimeImports);
   }
-  for (const file of PAGE_RUNTIME_SCRIPT_FILES) {
-    copyFile(path.join(repoRoot, "packages", "page-runtime", "src", file), path.join(distDir, file));
+  for (const file of compatibilityScripts) {
+    copyFile(path.join(repoRoot, "packages", "page-runtime", "src", file), path.join(distDir, "compatibility", file));
   }
-  copyFiltered(
-    path.join(extensionRoot, "src", "content-scripts"),
-    path.join(distDir, "content-scripts"),
-  );
   copyFiltered(
     path.join(extensionRoot, "sidepanel-app", "dist"),
     path.join(distDir, "sidepanel-app", "dist"),
   );
 
-  rewriteDistImport("background/controller/index.js", [
-    ["@webgpt/controller-core", "../controller-core/index.js"],
-  ]);
   const pageRuntime = JSON.parse(fs.readFileSync(
     path.join(repoRoot, "packages", "page-runtime", "package.json"), "utf8",
   ));
-  const runtimeDigest = createHash("sha256").update([
-    ...PAGE_RUNTIME_PRELUDE_SCRIPT_FILES,
-    ...Object.values(PAGE_RUNTIME_AGGREGATE_ADAPTER_SCRIPT_FILES),
-    ...PAGE_RUNTIME_TAIL_SCRIPT_FILES,
-  ].map(file => fs.readFileSync(path.join(distDir, file), "utf8")).join("\n;\n")).digest("hex");
+  const runtimeDigest = createHash("sha256").update(compatibilityScripts
+    .map(file => fs.readFileSync(path.join(distDir, "compatibility", file), "utf8")).join("\n;\n")).digest("hex");
   rewriteDistImport("background/runtime/contentScriptFiles.js", [
     ["@webgpt-mundhada/page-runtime/layers", "../page-runtime/layers.js"],
-    ["@webgpt-mundhada/page-runtime", "../page-runtime/manifest.js"],
     ['export const PAGE_RUNTIME_VERSION = "";', `export const PAGE_RUNTIME_VERSION = ${JSON.stringify(pageRuntime.version)};`],
     ['export const PAGE_RUNTIME_IDENTITY_VERSION = "";', `export const PAGE_RUNTIME_IDENTITY_VERSION = ${JSON.stringify(PAGE_RUNTIME_IDENTITY_VERSION)};`],
     ['export const PAGE_RUNTIME_DIGEST = "";', `export const PAGE_RUNTIME_DIGEST = ${JSON.stringify(runtimeDigest)};`],
@@ -153,43 +135,18 @@ async function main() {
   rewriteDistImport("background/runtime/codexPageRuntime.js", [
     ['from "acorn"', 'from "../vendor/acorn.mjs"'],
   ]);
-  rewriteDistImport("background/runtime/surfaces.js", [
-    ["@webgpt/controller-core", "../controller-core/index.js"],
-  ]);
-  rewriteDistImport("background/adapters/webgpt/plannerAdapter.js", [
-    ["@webgpt-mundhada/planner-http-adapter", "../../planner-http-adapter/index.js"],
-  ]);
-
   const required = [
     "manifest.json",
     "background/service-worker.js",
-    "background/controller/index.js",
-    "background/controller-core/index.js",
-    "background/planner-http-adapter/index.js",
-    "background/page-runtime/manifest.js",
     "background/page-runtime/layers.js",
     ...browserSessionModules.map(file => "background/page-runtime/" + file),
     "background/runtime/contentScriptFiles.js",
-    "content-scripts/agent.js",
-    "content-scripts/extractState.js",
-    "content-scripts/runner.js",
     "sidepanel-app/dist/assets/index.js",
     "sidepanel-app/dist/assets/index.css",
   ];
 
   for (const entry of required) {
     assertExists(path.join(distDir, entry));
-  }
-
-  const localBenchFile = path.join(extensionRoot, ".local-bench-config.json");
-  if (fs.existsSync(localBenchFile)) {
-    const { baseUrl, token } = JSON.parse(fs.readFileSync(localBenchFile, "utf8"));
-    if (baseUrl !== "http://localhost:3000" || typeof token !== "string" || !/^[a-f0-9]{64}$/.test(token)) {
-      throw new Error("Local bench config requires http://localhost:3000 and a 64-character hex token.");
-    }
-    fs.unlinkSync(path.join(distDir, localBenchModule));
-    fs.writeFileSync(path.join(distDir, localBenchModule),
-      `export const localBenchConfig = ${JSON.stringify({ baseUrl, token })};\n`, { mode: 0o600 });
   }
 
   console.log(`Built extension at ${distDir}`);

@@ -4,11 +4,18 @@ import {
 } from "./reviewed-tool.js";
 
 export { createWorkflowFrameDriver } from "./workflow-frame-driver.js";
-export { readScopedCheck, runReviewedHandler } from "./reviewed-tool-page.js";
+export { listReviewedScopeNodes, readScopedCheck, runReviewedHandler } from "./reviewed-tool-page.js";
 export { isReviewedContinuationInput, reviewedToolSha256, validateReviewedArtifact, validateReviewedTool } from "./reviewed-tool.js";
 
+export { HOST_STAGE_FORMAT, compileHostStage, runHostStage } from "./host-stage.js";
+
 export const BROWSER_SESSION_REVISION = "webgpt.browser-session.1";
-export const REVIEWED_WORKFLOW_REVISION = "webgpt.reviewed-workflow.1";
+export const REVIEWED_WORKFLOW_REVISION = "webgpt.reviewed-workflow.2";
+
+const STAGE_VISIBILITY_WAIT_MS = 2_500;
+const STAGE_VISIBILITY_POLL_MS = 100;
+const PREVIEW_PREFLIGHT_RETRIES = 2;
+const MAX_VISIBLE_SCOPES = 64;
 
 function fail(code, message) {
   return Object.assign(new Error(message), { code });
@@ -27,6 +34,11 @@ function frameIdentity(frame) {
 
 function isCurrentFrame(left, right) {
   return Boolean(left && right && frameIdentity(left) === frameIdentity(right));
+}
+
+function sameFrameDocument(left, right) {
+  return Boolean(left && right && ["tabId", "documentId", "rootUrl", "frameId", "loaderId", "url"].every(
+    key => left[key] === right[key]));
 }
 
 function checkedBinding(binding) {
@@ -191,6 +203,51 @@ export function createBrowserSession() {
     return { ...observation };
   }
 
+  async function visibleScopeIds(driver, frame, descriptor) {
+    const ids = await driver.listScopes?.(frame, descriptor);
+    if (!Array.isArray(ids) || ids.length > MAX_VISIBLE_SCOPES || new Set(ids).size !== ids.length ||
+        ids.some(id => !Number.isSafeInteger(id) || id < 1)) {
+      throw fail("REVIEWED_WORKFLOW_SCOPE_UNAVAILABLE", "The browser could not resolve the reviewed scope.");
+    }
+    return ids;
+  }
+
+  function scopeForCheck(operation, frame, before = false) {
+    if (!operation.tool.useScope && (!operation.tool.openScope || before)) return undefined;
+    if (!isCurrentFrame(frame, operation.scope?.frame)) {
+      throw fail("REVIEWED_WORKFLOW_SCOPE_STALE", "The reviewed scope belongs to a different frame or document.");
+    }
+    return operation.scope.id;
+  }
+
+  async function selectOpenedScope(operation, landing, attachedGeneration, deadline, allowExistingScope) {
+    const { driver, tool, originalScopes } = operation;
+    do {
+      const frame = await driver.resolveFrame(tool.framePath || [], "witness");
+      if (closed || generation !== attachedGeneration || !isCurrentFrame(frame, originalScopes?.frame) ||
+          !sameBinding(landing, checkedBinding(await driver.readBinding()))) {
+        throw fail("REVIEWED_WORKFLOW_SCOPE_STALE", "The document changed before the newly opened scope was verified.");
+      }
+      const ids = await visibleScopeIds(driver, frame, tool.openScope);
+      const opened = ids.filter(id => !originalScopes.ids.includes(id));
+      if (opened.length > 1) {
+        throw fail("REVIEWED_SCOPE_AMBIGUOUS", "The reviewed action opened more than one matching scope.");
+      }
+      const id = opened[0] ?? (allowExistingScope && ids.length === 1 ? ids[0] : undefined);
+      if (id !== undefined) {
+        operation.scope = { id, frame, descriptor: tool.openScope };
+        return;
+      }
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) {
+        throw ids.length > 1
+          ? fail("REVIEWED_SCOPE_AMBIGUOUS", "Multiple scopes match, with no uniquely opened scope.")
+          : fail("REVIEWED_WORKFLOW_SCOPE_UNAVAILABLE", "The reviewed action did not reveal its scope.");
+      }
+      await new Promise(resolve => setTimeout(resolve, Math.min(STAGE_VISIBILITY_POLL_MS, remaining)));
+    } while (true);
+  }
+
   async function collect(operation, { before = false, landing = operation.binding } = {}) {
     const { checks, driver, witnessSalt } = operation;
     const frames = new Map();
@@ -206,10 +263,50 @@ export function createBrowserSession() {
       if (!frame || (prior && sameBinding(landing, operation.binding) && !isCurrentFrame(frame, prior))) {
         throw fail("FRAME_DOCUMENT_STALE", "A verification frame changed during the operation.");
       }
-      readings[index] = { frame, reading: await driver.readCheck(frame, check, witnessSalt) };
+      readings[index] = { frame,
+        reading: await driver.readCheck(frame, check, witnessSalt, scopeForCheck(operation, frame, before)) };
     }
     if (!sameBinding(landing, checkedBinding(await driver.readBinding()))) {
       throw fail("BROWSER_DOCUMENT_STALE", "The page changed during independent verification.");
+    }
+    return readings;
+  }
+
+  async function awaitStageVisibility(operation, readings, {
+    before = false, landing, attachedGeneration, deadline = performance.now() + STAGE_VISIBILITY_WAIT_MS,
+  }) {
+    const { checks, driver, witnessSalt } = operation;
+    const missing = samples => checks.flatMap((check, index) =>
+      check.kind === "visible" && (before ? checksBefore(check) : check.phase !== "before") &&
+      !approvedObservation(check, samples[index]?.reading) ? [index] : []);
+    let pending = missing(readings);
+    if (!pending.length) return readings;
+
+    while (performance.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, Math.min(STAGE_VISIBILITY_POLL_MS, deadline - performance.now())));
+      if (closed || generation !== attachedGeneration || !sameBinding(landing, checkedBinding(await driver.readBinding()))) {
+        throw fail("BROWSER_DOCUMENT_STALE", "The verified landing changed while waiting for its reviewed control.");
+      }
+      const stillPending = [];
+      for (const index of pending) {
+        if (performance.now() >= deadline) return readings;
+        const check = checks[index];
+        const frame = await driver.resolveFrame(check.framePath || [], "witness");
+        if (!isCurrentFrame(frame, readings[index]?.frame)) {
+          throw fail("FRAME_DOCUMENT_STALE", "The reviewed control changed frame while waiting for visibility.");
+        }
+        const reading = await driver.readCheck(frame, check, witnessSalt, scopeForCheck(operation, frame, before));
+        if (!approvedObservation(check, reading)) stillPending.push(index);
+      }
+      if (!stillPending.length) {
+        // The control can disappear between the triggering poll and the full read.
+        // Only accept the full read. Keep the original deadline if it loses visibility.
+        readings = await collect(operation, { before, landing });
+        pending = missing(readings);
+        if (!pending.length) return readings;
+      } else {
+        pending = stillPending;
+      }
     }
     return readings;
   }
@@ -223,7 +320,7 @@ export function createBrowserSession() {
     };
   }
 
-  async function prove(operation) {
+  async function prove(operation, { allowExistingScope = false } = {}) {
     const { artifact, actionReceipt, driver, navigation, checks, before, tool } = operation;
     let evidence = [];
     try {
@@ -246,14 +343,27 @@ export function createBrowserSession() {
           throw fail("FRAME_DOCUMENT_STALE", "The execution frame changed before verification.");
         }
       }
-      const after = await collect(operation, { landing });
-      evidence = evidenceFor(checks, before, after);
+      const attachedGeneration = generation;
       const independentlyWitnessedWrite = checks.some(({ kind }) => kind === "committed");
       const observedControl = !operation.workflow || tool.effect !== "write" ||
         independentlyWitnessedWrite || actionReceipt?.dispatched === true;
       const dispatched = actionReceipt?.ok === true ||
         (!actionReceipt && (independentlyWitnessedWrite || moved));
-      if (dispatched && observedControl && !actionReceipt?.attempts && evidence.every(check => check.passed)) {
+      const mayVerify = dispatched && observedControl && !actionReceipt?.attempts;
+      const wait = operation.workflow && mayVerify && (moved || (tool.effect === "write" && actionReceipt?.dispatched));
+      let deadline;
+      if (tool.openScope && !operation.scope) {
+        deadline = performance.now() + (wait ? STAGE_VISIBILITY_WAIT_MS : 0);
+        await selectOpenedScope(operation, landing, attachedGeneration, deadline, allowExistingScope);
+      }
+      let after = await collect(operation, { landing });
+      if (wait) after = await awaitStageVisibility(operation, after, { landing, attachedGeneration, deadline });
+      evidence = evidenceFor(checks, before, after);
+      if (mayVerify && checks.some((check, index) => check.kind === "visible" && !evidence[index].passed &&
+          after[index]?.reading?.issue === "ambiguous")) {
+        return receipt(operation, "uncertain", { checks: evidence, actionReceipt, code: "REVIEWED_SCOPE_AMBIGUOUS" });
+      }
+      if (mayVerify && evidence.every(check => check.passed)) {
         const data = checks.flatMap(({ kind, fieldKey, equals, phase }, index) => {
           if (kind !== "value" || equals !== undefined) return [];
           const observed = phase === "before" ? before[index] : after[index];
@@ -271,45 +381,64 @@ export function createBrowserSession() {
     return receipt(operation, "uncertain", { checks: evidence, actionReceipt, code: "REVIEWED_TOOL_EFFECT_UNVERIFIED" });
   }
 
-  async function reconcile(operation) {
-    const result = await prove(operation);
+  async function reconcile(operation, options) {
+    const result = await prove(operation, options);
     operation.result = structuredClone(result);
     if (result.ok && pending === operation) pending = undefined;
     return result;
   }
 
-  async function invoke({ artifact, input, authority, operationId, expectedBinding, navigation, driver }) {
+  async function invoke({ artifact, input, authority, operationId, expectedBinding, navigation, driver,
+    allowPreviewResume = false, resumePreflight = false, startStage }) {
     const tool = artifact?.reviewedTool;
     const identity = { artifact: artifact || {}, binding: binding || {} };
     const resume = Boolean(tool?.workflow && isReviewedContinuationInput(input));
     if (!tool || !input || !validateReviewedTool(tool, resume ? undefined : input) || !["preview", "active"].includes(authority?.mode) ||
         authority.sha256 !== artifact.sha256 || authority.reviewedToolSha256 !== artifact.reviewedToolSha256 ||
         (resume && authority.mode !== "active") ||
+        (allowPreviewResume && (authority.mode !== "preview" || !tool.workflow)) ||
+        (resumePreflight && !allowPreviewResume) ||
         (tool.workflow && !validChoiceIds(authority.choiceIds)) ||
         (authority.mode === "preview" && canonicalJson(input) !== canonicalJson(authority.input))) {
       return receipt(identity, "blocked", { code: "REVIEWED_TOOL_AUTHORITY_INVALID" });
+    }
+    if (startStage !== undefined && (resume || authority.mode !== "active" ||
+        !tool.workflow?.stages.some(stage => stage.id === startStage && stage.entryUrlInputPath))) {
+      return receipt(identity, "blocked", { code: "REVIEWED_WORKFLOW_ENTRY_DENIED" });
     }
     if (!await validateReviewedArtifact(artifact)) {
       return receipt(identity, "blocked", { code: "REVIEWED_TOOL_HASH_MISMATCH" });
     }
     const artifactKey = canonicalJson([artifact.draftId, artifact.sha256, artifact.reviewedToolSha256]);
-    const key = canonicalJson([artifactKey, authority.mode, input, navigation, tool.workflow && authority.choiceIds]);
+    const previewScope = allowPreviewResume ? { origin: artifact.origin, pathPrefix: artifact.pathPrefix,
+      startPath: artifact.startPath, transitions: artifact.candidateNavigationTransitions,
+      adapterId: artifact.adapterId, requiredCapability: artifact.requiredCapability,
+      requiredToolName: artifact.requiredToolName, allowedEffects: artifact.allowedEffects, allowedTools: artifact.allowedTools } : null;
+    const key = canonicalJson([artifactKey, authority.mode, input, navigation, tool.workflow && authority.choiceIds, previewScope, startStage]);
     if (typeof operationId !== "string" || !operationId || operationId.length > 160) {
       return receipt(identity, "blocked", { code: "REVIEWED_TOOL_OPERATION_ID_REQUIRED" });
     }
     const previous = journal.get(operationId);
     if (previous) {
       if (previous.key !== key) return receipt(identity, "blocked", { code: "REVIEWED_TOOL_OPERATION_CONFLICT" });
+      if (resumePreflight) {
+        if (pending || previous.result?.status !== "preflight_retry" || previous.preflightRetries >= PREVIEW_PREFLIGHT_RETRIES) {
+          return receipt(identity, "blocked", { code: "REVIEWED_PREVIEW_RETRY_UNAVAILABLE" });
+        }
+        return resumePreview(previous, artifact, driver, expectedBinding);
+      }
       if (pending === previous) return reconcile(previous);
       if (previous.workflowRun && pending === previous.operation) return recoverWorkflow(previous);
       return structuredClone(previous.result);
     }
+    if (resumePreflight) return receipt(identity, "blocked", { code: "REVIEWED_PREVIEW_RETRY_UNAVAILABLE" });
     if (pending && !(await reconcile(pending)).ok) {
       return receipt(identity, "blocked", { code: "BROWSER_WRITE_UNCERTAIN" });
     }
     if (journal.size >= 1024) return receipt(identity, "blocked", { code: "BROWSER_OPERATION_LIMIT" });
     if (tool.workflow) {
-      return invokeWorkflow({ artifact, artifactKey, input, authority, operationId, key, expectedBinding, driver, resume });
+      return invokeWorkflow({ artifact, artifactKey, input, authority, operationId, key, expectedBinding, driver, resume,
+        allowPreviewResume, startStage });
     }
     const operation = {
       artifact, tool, key, navigation, driver,
@@ -333,6 +462,13 @@ export function createBrowserSession() {
           workflow && !pathWithin(url.pathname, tool.pathPrefix)) {
         throw fail("REVIEWED_TOOL_SCOPE_DENIED", "The current document is outside the reviewed adapter scope.");
       }
+      if (operation.entryUrl !== undefined) {
+        const expected = httpUrl(operation.entryUrl, artifact.origin);
+        if (!expected || url.pathname.replace(/\/+$/u, "") !== expected.pathname.replace(/\/+$/u, "") ||
+            url.search !== expected.search || url.hash !== expected.hash) {
+          throw fail("REVIEWED_WORKFLOW_ENTRY_MISMATCH", "The live page is different from the approved input URL.");
+        }
+      }
       if ((tool.effect === "navigate" && !navigation) || (navigation && (
         tool.effect === "read" || tool.framePath?.length || navigation.origin !== artifact.origin ||
         (navigation.expectedUrl !== undefined && !httpUrl(navigation.expectedUrl, artifact.origin)) ||
@@ -347,17 +483,41 @@ export function createBrowserSession() {
       if (!operation.frame || !httpUrl(operation.frame.url, artifact.origin)) {
         throw fail("FRAME_UNAVAILABLE", "The execution frame is outside the reviewed same-origin scope.");
       }
+      if (tool.openScope || tool.useScope) {
+        const frame = await driver.resolveFrame(tool.framePath || [], "witness");
+        if (!sameFrameDocument(frame, operation.frame)) {
+          throw fail("REVIEWED_WORKFLOW_SCOPE_STALE", "The reviewed scope does not belong to the execution frame.");
+        }
+        if (tool.openScope) {
+          operation.originalScopes = { frame, ids: await visibleScopeIds(driver, frame, tool.openScope) };
+        } else {
+          const { scope } = operation;
+          if (!scope || !isCurrentFrame(frame, scope.frame) ||
+              !(await visibleScopeIds(driver, frame, scope.descriptor)).includes(scope.id)) {
+            throw fail("REVIEWED_WORKFLOW_SCOPE_STALE", "The previously verified scope is no longer available.");
+          }
+        }
+      }
       operation.before = await collect(operation, { before: true });
+      if (operation.waitForLandingVisibility) {
+        operation.before = await awaitStageVisibility(operation, operation.before, {
+          before: true, landing: operation.binding, attachedGeneration,
+        });
+      }
       for (const [index, check] of operation.checks.entries()) {
         const prior = operation.before[index]?.reading;
         if (["before", "both"].includes(check.phase) && !approvedObservation(check, prior)) {
-          throw fail("REVIEWED_TOOL_PRECONDITION_FAILED", "The live page did not match a reviewed precondition.");
+          return receipt(operation, "blocked", { code: "REVIEWED_TOOL_PRECONDITION_FAILED",
+            failedCheck: { kind: check.kind, fieldKey: check.fieldKey,
+              issue: prior?.issue ?? (prior?.present ? "value_mismatch" : "unavailable") } });
         }
         if (check.kind === "empty" && (!prior?.present || prior.value !== "")) {
           throw fail(prior?.present ? "FIELD_NOT_EMPTY" : "FIELD_NOT_VISIBLE", "The reviewed editor is unavailable or already filled.");
         }
         if (check.kind === "committed" && (!prior?.present || Object.is(prior.value, check.equals))) {
-          throw fail("WRITE_TARGET_UNAVAILABLE", "The write target is missing, ambiguous, or already contains the requested value.");
+          return receipt(operation, "blocked", { code: "WRITE_TARGET_UNAVAILABLE",
+            failedCheck: { kind: check.kind, fieldKey: check.fieldKey,
+              issue: prior?.present ? "already_matches" : prior?.issue ?? "unavailable" } });
         }
         if (check.kind === "unchanged" && (!prior?.present || typeof prior.value !== "string")) {
           throw fail("ELEMENT_IDENTITIES_UNAVAILABLE", "The browser could not capture the approved comparison baseline.");
@@ -373,6 +533,7 @@ export function createBrowserSession() {
     onDispatch();
     const dispatch = navigating => driver.invoke(operation.frame, {
       artifact, tool, input, checks: operation.checks, navigation, navigating, ...(workflow && { workflow }),
+      ...(tool.useScope && { scopeId: operation.scope.id }),
     });
     try {
       if (navigation) {
@@ -417,6 +578,7 @@ export function createBrowserSession() {
       checks: evidence.flatMap(stage => stage.checks),
       workflow: {
         startIndex: entry.startIndex, stages: structuredClone(evidence),
+        ...(entry.workflowRun.entryStage && { entryStage: entry.workflowRun.entryStage }),
         ...(entry.recovery && { recovery: entry.recovery }),
       },
       ...fields,
@@ -453,7 +615,24 @@ export function createBrowserSession() {
     return true;
   }
 
-  async function invokeWorkflow({ artifact, artifactKey, input, authority, operationId, key, expectedBinding, driver, resume }) {
+  async function resumePreview(entry, artifact, driver, expectedBinding) {
+    const { browserBinding } = entry.result;
+    let live;
+    try {
+      live = checkedBinding(await driver.readBinding());
+    } catch {
+      return receipt({ artifact, binding: browserBinding }, "blocked", { code: "BROWSER_DOCUMENT_UNAVAILABLE" });
+    }
+    if (!sameBinding(live, expectedBinding) || !sameBinding(live, browserBinding)) {
+      return receipt({ artifact, binding: browserBinding }, "blocked", { code: "REVIEWED_WORKFLOW_CONTINUATION_STALE" });
+    }
+    entry.startIndex = entry.workflowRun.evidence.length;
+    entry.preflightRetries += 1;
+    return executeWorkflow(entry, artifact, driver, live);
+  }
+
+  async function invokeWorkflow({ artifact, artifactKey, input, authority, operationId, key, expectedBinding, driver, resume,
+    allowPreviewResume, startStage }) {
     const identity = { artifact, binding: binding || {} };
     const blocked = code => receipt(identity, "blocked", { code });
     let live;
@@ -501,12 +680,13 @@ export function createBrowserSession() {
     } else {
       const { entry, stages } = artifact.reviewedTool.workflow;
       workflowRun = {
-        artifactKey, stageId: entry, stages: new Map(stages.map(stage => [stage.id, stage])), input,
+        artifactKey, stageId: startStage ?? entry, entryStage: startStage,
+        stages: new Map(stages.map(stage => [stage.id, stage])), input,
         previewChoices: authority.mode === "preview" ? authority.choiceIds || [] : undefined,
         choiceIndex: 0, evidence: [],
       };
     }
-    const entry = { key, workflowRun, startIndex: workflowRun.evidence.length,
+    const entry = { key, workflowRun, startIndex: workflowRun.evidence.length, allowPreviewResume, preflightRetries: 0,
       ...(continuation?.recoveryKind && { recovery: {
         kind: continuation.recoveryKind, stageId: workflowRun.stageId, from: continuation.binding, to: live,
       } }) };
@@ -531,9 +711,22 @@ export function createBrowserSession() {
       if (!policy) return blocked("REVIEWED_WORKFLOW_STAGE_INPUT_INVALID");
       const navigation = stageNavigation(artifact, stage, next, live);
       const tool = { ...stage, name: artifact.reviewedTool.name, controls: policy.controls };
-      const operation = { artifact, tool, driver, navigation, workflow, checks: policy.checks, witnessSalt: crypto.randomUUID() };
+      const previous = run.evidence.at(-1);
+      const waitForLandingVisibility = (run.evidence.length > entry.startIndex &&
+        sameBinding(previous?.navigation?.to, live)) ||
+        (entry.result?.status === "preflight_retry" && entry.result.failedStage === stage.id);
+      const operation = { artifact, tool, driver, navigation, workflow, checks: policy.checks,
+        entryUrl: policy.entryUrl, witnessSalt: crypto.randomUUID(), waitForLandingVisibility,
+        ...(tool.useScope && { scope: run.scope }) };
       entry.operation = operation;
       const { navigation: verifiedNavigation, actionReceipt, ...result } = await executeStage(operation, run.input, live);
+      if (preview && entry.allowPreviewResume && run.evidence.length &&
+          result.status === "blocked" && result.code === "REVIEWED_TOOL_PRECONDITION_FAILED" && result.failedCheck?.kind === "visible") {
+        return rememberWorkflowResult(entry, workflowReceipt(entry, result, {
+          status: entry.preflightRetries < PREVIEW_PREFLIGHT_RETRIES ? "preflight_retry" : "preflight_blocked",
+          failedStage: stage.id,
+        }));
+      }
       if (!preview && run.evidence.length && result.status === "blocked" && recoverableStageChecks.has(result.code)) {
         return recoverableWorkflowResult(entry, operation, { ...result, browserBinding: live }, "preflight");
       }
@@ -541,6 +734,7 @@ export function createBrowserSession() {
       run.evidence.push(evidence);
       if (!result.ok) return rememberWorkflowResult(entry, workflowReceipt(entry, result, { failedStage: stage.id }));
       live = result.browserBinding;
+      if (tool.openScope) run.scope = operation.scope;
       if (!carryStageData(run, actionReceipt)) return blocked("REVIEWED_WORKFLOW_STAGE_RESULT_INVALID");
       run.stageId = stage.next;
       if (actionReceipt?.choices !== undefined && !stage.pause) return blocked("REVIEWED_WORKFLOW_STAGE_RESULT_INVALID", stage.id);
@@ -569,15 +763,24 @@ export function createBrowserSession() {
     return blocked("REVIEWED_WORKFLOW_STAGE_INVALID");
   }
 
-  async function recoverWorkflow(entry, driver) {
+  async function recoverWorkflow(entry, { scopeConfirmed = false } = {}) {
     if (!entry.operation || entry.result?.status !== "uncertain") return structuredClone(entry.result);
     const operation = entry.operation;
-    const { navigation, actionReceipt, ...result } = await reconcile(driver ? { ...operation, driver } : operation);
-    if (result.ok && pending === operation) pending = undefined;
+    const priorAction = operation.actionReceipt;
+    const awaitingScopeChoice = Boolean(operation.tool.openScope) && !operation.scope &&
+      entry.result.code === "REVIEWED_SCOPE_AMBIGUOUS";
+    const hasExactWitness = operation.checks.some(check => check.kind === "value" && check.equals != null);
+    const allowExistingScope = scopeConfirmed === true && awaitingScopeChoice && hasExactWitness &&
+      priorAction?.ok === true && priorAction.dispatched === true && !priorAction.attempts;
+    const { navigation, actionReceipt, ...result } = await reconcile(operation, { allowExistingScope });
+    if (awaitingScopeChoice && !allowExistingScope && result.code === "REVIEWED_WORKFLOW_SCOPE_UNAVAILABLE") {
+      result.code = "REVIEWED_SCOPE_AMBIGUOUS";
+    }
     const run = entry.workflowRun;
     const { id, next, effect } = operation.tool;
     run.evidence[run.evidence.length - 1] = stageEvidence(operation.tool, { ...result, navigation });
     if (!result.ok) return rememberWorkflowResult(entry, workflowReceipt(entry, result, { failedStage: id }));
+    if (operation.tool.openScope) run.scope = operation.scope;
     if (!next) return rememberWorkflowResult(entry, workflowReceipt(entry, result));
     if (!run.previewChoices && effect !== "read" && actionReceipt?.choices === undefined && carryStageData(run, actionReceipt)) {
       run.stageId = next;
@@ -598,11 +801,11 @@ export function createBrowserSession() {
       const snapshot = structuredClone(data);
       return run(() => invoke({ ...snapshot, driver }));
     },
-    recover(operationId) {
+    recover(operationId, { scopeConfirmed = false } = {}) {
       return run(() => {
         const operation = journal.get(operationId);
         if (!operation) return undefined;
-        if (operation.workflowRun) return recoverWorkflow(operation);
+        if (operation.workflowRun) return recoverWorkflow(operation, { scopeConfirmed });
         return pending === operation ? reconcile(operation) : structuredClone(operation.result);
       });
     },

@@ -1,3 +1,5 @@
+import { HOST_STAGE_FORMAT } from "./host-stage.js";
+
 const identifier = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u;
 const digest = /^[a-f0-9]{64}$/u;
 const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -136,6 +138,21 @@ function validControls(controls, effect) {
     (control.inputPath === undefined || effect === "navigate" && control.kind === "click" && valuePath(control.inputPath)));
 }
 
+function validStageScope(stage, executionFormat) {
+  const { openScope, useScope, effect, checks, controls } = stage;
+  if (openScope === undefined && useScope === undefined) return true;
+  if (executionFormat !== HOST_STAGE_FORMAT || effect === "navigate" ||
+      checks.some(check => check.shadowHosts?.length ||
+        canonicalJson(check.framePath ?? stage.framePath ?? []) !== canonicalJson(stage.framePath ?? []))) return false;
+  if (openScope !== undefined) {
+    return useScope === undefined && effect === "write" &&
+      closed(openScope, ["selector", "shadowHosts"]) && selector(openScope.selector) && shadowPath(openScope.shadowHosts) &&
+      controls?.some(control => control.kind === "click") &&
+      checks.every(({ kind, phase }) => ["visible", "value"].includes(kind) && (phase === undefined || phase === "after"));
+  }
+  return useScope === true && stage.entryUrlInputPath === undefined && !controls?.some(control => control.shadowHosts?.length);
+}
+
 function reviewedStages(tool) {
   const { workflow, effect, checks } = tool;
   if (!closed(workflow, ["entry", "stages"]) || typeof workflow.entry !== "string" || !identifier.test(workflow.entry) ||
@@ -143,21 +160,27 @@ function reviewedStages(tool) {
       !Array.isArray(checks) || checks.length || tool.framePath !== undefined) return null;
   const stages = new Map();
   for (const stage of workflow.stages) {
-    if (!closed(stage, ["id", "pathPrefix", "effect", "checks", "framePath", "next", "pause", "controls"]) ||
+    if (!closed(stage, ["id", "pathPrefix", "effect", "checks", "framePath", "next", "pause", "controls", "entryUrlInputPath", "openScope", "useScope"]) ||
         typeof stage.id !== "string" || !identifier.test(stage.id) || stages.has(stage.id) ||
         !pathWithin(stage.pathPrefix, stage.pathPrefix) || !effects.includes(stage.effect) || !framePath(stage.framePath) ||
         stage.next !== undefined && (typeof stage.next !== "string" || !identifier.test(stage.next)) ||
         stage.pause !== undefined && (stage.pause !== true || stage.effect !== "read" || !stage.next) ||
         stage.effect === "navigate" && (!stage.next || stage.framePath?.length) ||
-        !validControls(stage.controls, stage.effect) || !validChecks(stage, { allowControlWrite: Boolean(stage.controls?.length) })) return null;
+        stage.entryUrlInputPath !== undefined && (!valuePath(stage.entryUrlInputPath) || stage.entryUrlInputPath[0] === "$workflow") ||
+        !validControls(stage.controls, stage.effect) || !validChecks(stage, { allowControlWrite: Boolean(stage.controls?.length) }) ||
+        !validStageScope(stage, tool.executionFormat)) return null;
     stages.set(stage.id, stage);
   }
   const chain = [];
   const visited = new Set();
   for (let id = workflow.entry; id; id = stages.get(id).next) {
     if (!stages.has(id) || visited.has(id)) return null;
+    const stage = stages.get(id);
+    const previous = chain.at(-1);
+    if (stage.useScope && (!(previous?.openScope || previous?.useScope) ||
+        canonicalJson(stage.framePath ?? []) !== canonicalJson(previous.framePath ?? []))) return null;
     visited.add(id);
-    chain.push(stages.get(id));
+    chain.push(stage);
   }
   const strongest = chain.some(stage => stage.effect === "write") ? "write" : chain.some(stage => stage.effect === "navigate") ? "navigate" : "read";
   return visited.size === stages.size && strongest === effect && chain.reduce((total, stage) => total + stage.checks.length, 0) <= 32
@@ -171,7 +194,7 @@ function validCheckInput(check) {
 
 export function validateReviewedTool(tool, input) {
   try {
-    if (!closed(tool, ["name", "description", "inputSchema", "effect", "framePath", "checks", "workflow"]) ||
+    if (!closed(tool, ["name", "description", "inputSchema", "effect", "framePath", "checks", "workflow", "executionFormat"]) ||
         typeof tool.name !== "string" || !identifier.test(tool.name) ||
         typeof tool.description !== "string" || !tool.description.trim() || tool.description.length > 2400 ||
         !effects.includes(tool.effect) || !framePath(tool.framePath) ||
@@ -179,6 +202,7 @@ export function validateReviewedTool(tool, input) {
         Object.hasOwn(tool.inputSchema.properties || {}, "type") ||
         canonicalJson(tool).length > 32_000 || !validSchema(tool.inputSchema)) return false;
     const staged = tool.workflow !== undefined;
+    if (tool.executionFormat !== undefined && (tool.executionFormat !== HOST_STAGE_FORMAT || !staged)) return false;
     const stages = staged ? reviewedStages(tool) : [tool];
     if (!stages || (!staged && !validChecks(tool)) ||
         (staged && workflowKeys.some(key => Object.hasOwn(tool.inputSchema.properties || {}, key)))) return false;
@@ -210,7 +234,9 @@ export function bindWorkflowStage(stage, input, workflow) {
     { equals: resolvedValue(input, control.inputPath, workflow) }) }));
   if (!checks.every(validCheckInput) || controls?.some(control => control.inputPath &&
       (typeof control.equals !== "string" || !control.equals || control.equals.length > 2_048))) return null;
-  return { checks, controls };
+  const entryUrl = stage.entryUrlInputPath && valueAt(input, stage.entryUrlInputPath);
+  if (stage.entryUrlInputPath && (typeof entryUrl !== "string" || !entryUrl || entryUrl.length > 2_048)) return null;
+  return { checks, controls, entryUrl };
 }
 
 export function isReviewedContinuationInput(input) {

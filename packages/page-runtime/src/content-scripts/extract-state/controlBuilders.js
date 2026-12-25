@@ -197,18 +197,7 @@
     return 0;
   }
 
-  function isDebugTarget(el) {
-    if (!el || !(el instanceof Element)) return false;
-
-    const aria = normalizeText(el.getAttribute("aria-label"));
-    return aria.includes("SYSENG-118923 ");
-  }
-
   function scorePromotableContainer(el) {
-    if (isDebugTarget(el)) {
-      console.log("yes this one");
-    }
-
     if (!el || !(el instanceof Element)) {
       return { score: 0, reasons: [] };
     }
@@ -673,7 +662,6 @@
     elementSizeScore,
     repeatedSiblingPatternScore,
     stableClassPatternScore,
-    isDebugTarget,
     scorePromotableContainer,
     shouldPromoteContainer,
     findPromotableAncestor,

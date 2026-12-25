@@ -4,89 +4,9 @@ function truncateJson(value, maxLength = 4000) {
   return `${text.slice(0, maxLength)}\n...`;
 }
 
-function resultRows(finalResult) {
-  return Array.isArray(finalResult?.rows) ? finalResult.rows : [];
-}
-
-function rowType(row) {
-  if (row?.kind === "eprocure_tender" || row?.tenderId || row?.referenceNo) {
-    return "eprocure_tender";
-  }
-  return "ipo";
-}
-
-function rowFields(row) {
-  if (rowType(row) === "eprocure_tender") {
-    return [
-      ["Title", row.title || row.name || "Tender"],
-      ["Tender ID", row.tenderId || ""],
-      ["Reference", row.referenceNo || ""],
-      ["Organisation", row.organisationChain || ""],
-      ["Published", row.published || ""],
-      ["Closing", row.closing || ""],
-      ["Opening", row.opening || ""],
-      ["Detail", row.detailUrl || ""],
-    ];
-  }
-
-  return [
-    ["Name", row.name || "IPO"],
-    ["Subscription", row.subscription || ""],
-    ["GMP", [row.gmp, row.gmpPercent].filter(Boolean).join(" ")],
-    ["Price", row.price || ""],
-    ["Open", row.open || ""],
-    ["Close", row.close || ""],
-    ["Updated", row.updated || ""],
-    ["Detail", row.detailUrl || ""],
-  ];
-}
-
-function formatRowsText(rows) {
-  if (!rows.length) return "";
-
-  return rows
-    .map((row, index) => {
-      const fields = rowFields(row).filter(([, value]) => value);
-      const [primaryLabel, primaryValue] = fields[0] || ["Row", ""];
-      const rest = fields
-        .slice(1)
-        .map(([label, value]) => `${label}: ${value}`);
-      return [`${index + 1}. ${primaryValue || primaryLabel}`, ...rest].join("; ");
-    })
-    .join("\n");
-}
-
-function formatRowsHtml(rows) {
-  if (!rows.length) return "";
-
-  const type = rowType(rows[0]);
-  const headers =
-    type === "eprocure_tender"
-      ? ["Title", "Tender ID", "Reference", "Organisation", "Published", "Closing", "Opening"]
-      : ["Name", "Subscription", "GMP", "Price", "Open", "Close", "Updated"];
-  const head = headers.map((header) => `<th>${escapeHtml(header)}</th>`).join("");
-  const body = rows
-    .map((row) => {
-      const fields = rowFields(row).filter(([label]) => label !== "Detail");
-      const values = headers.map((header) => fields.find(([label]) => label === header)?.[1] || "");
-      const cells = values.map((value, index) =>
-        index === 0 && row.detailUrl
-          ? `<a href="${escapeHtml(row.detailUrl)}">${escapeHtml(value)}</a>`
-          : escapeHtml(value),
-      );
-      return `<tr>${cells.map((cell) => `<td>${cell}</td>`).join("")}</tr>`;
-    })
-    .join("");
-
-  return `<table border="1" cellpadding="6" cellspacing="0"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
-}
-
 function buildEmail({ notification, routine, cloudRun }) {
   const status = cloudRun.status;
   const subject = `[WebGPT] ${routine?.name || "Routine"} ${status}`;
-  const rows = resultRows(cloudRun.finalResult);
-  const rowsText = formatRowsText(rows);
-  const rowsHtml = formatRowsHtml(rows);
   const lines = [
     `Routine: ${routine?.name || notification.routineId}`,
     `Status: ${status}`,
@@ -100,10 +20,6 @@ function buildEmail({ notification, routine, cloudRun }) {
 
   if (cloudRun.error?.message) {
     lines.push("Error:", cloudRun.error.message, "");
-  }
-
-  if (rowsText) {
-    lines.push("Rows:", rowsText, "");
   }
 
   if (cloudRun.finalResult) {
@@ -120,7 +36,7 @@ function buildEmail({ notification, routine, cloudRun }) {
   const bodyText = lines.join("\n");
   const html = `
     <h2>WebGPT routine ${status}</h2>
-    <p><strong>Routine:</strong> ${routine?.name || notification.routineId}</p>
+    <p><strong>Routine:</strong> ${escapeHtml(routine?.name || notification.routineId)}</p>
     <p><strong>Status:</strong> ${status}</p>
     <p><strong>CloudRun:</strong> ${cloudRun.id}</p>
     ${
@@ -133,7 +49,6 @@ function buildEmail({ notification, routine, cloudRun }) {
         ? `<h3>Error</h3><p>${escapeHtml(cloudRun.error.message)}</p>`
         : ""
     }
-    ${rowsHtml ? `<h3>Rows</h3>${rowsHtml}` : ""}
     ${
       cloudRun.finalResult
         ? `<h3>Final result</h3><pre>${escapeHtml(truncateJson(cloudRun.finalResult))}</pre>`

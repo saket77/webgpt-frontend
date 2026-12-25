@@ -1,7 +1,6 @@
 import { defaultDatabasePath } from "./paths.js";
 
 const DEFAULT_PORT = 3100;
-const DEFAULT_BACKEND_URL = "http://localhost:3000";
 const DEFAULT_TIMEOUT_MS = 120000;
 const DEFAULT_ROUTINE_SCHEDULER_INTERVAL_MS = 60000;
 const DEFAULT_NOTIFICATION_INTERVAL_MS = 15000;
@@ -43,7 +42,7 @@ export function readCloudServiceConfig(env = process.env) {
 
   return {
     adminToken,
-    backend: env.WEBGPT_BACKEND_URL || DEFAULT_BACKEND_URL,
+    plannerRoot: env.WEBGPT_CODEX_PLANNER_ROOT || undefined,
     dbPath: env.WEBGPT_CLOUD_DB_PATH || defaultDatabasePath,
     emailFrom,
     emailProvider,

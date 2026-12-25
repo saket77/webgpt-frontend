@@ -1,11 +1,5 @@
 import { validateCreateCloudRunRequest } from "./validation.js";
-import { getRoutineTemplate } from "./templates.js";
 import { computeNextDailyRunAt, validateDailySchedule } from "./schedule.js";
-
-const SUPPORTED_WORKFLOW_TEMPLATE_IDS = new Set([
-  "ipo_gmp_daily",
-  "eprocure_hospital_daily",
-]);
 
 function nonEmptyString(value) {
   return typeof value === "string" && value.trim().length > 0;
@@ -20,46 +14,8 @@ function normalizeWorkflow(workflow) {
     return { ok: false, error: "workflow must be an object." };
   }
 
-  const type = workflow.type || "cloud_run";
-  if (type !== "cloud_run" && type !== "supported_workflow") {
-    return {
-      ok: false,
-      error: "Only cloud_run and supported_workflow workflows are supported in v0.",
-    };
-  }
-
   const validation = validateCreateCloudRunRequest(workflow);
   if (!validation.ok) return validation;
-
-  if (type === "supported_workflow") {
-    const templateId = String(workflow.templateId || "").trim();
-    const strategy = String(workflow.strategy || "").trim();
-
-    if (!SUPPORTED_WORKFLOW_TEMPLATE_IDS.has(templateId)) {
-      return {
-        ok: false,
-        error: `Unsupported supported_workflow templateId: ${templateId || "(missing)"}.`,
-      };
-    }
-
-    if (strategy !== "deterministic_then_browserbase") {
-      return {
-        ok: false,
-        error: `Unsupported supported_workflow strategy: ${strategy || "(missing)"}.`,
-      };
-    }
-
-    return {
-      ok: true,
-      value: {
-        type: "supported_workflow",
-        templateId,
-        strategy,
-        ...validation.value,
-        filters: isObject(workflow.filters) ? { ...workflow.filters } : {},
-      },
-    };
-  }
 
   return {
     ok: true,
@@ -110,28 +66,11 @@ export function validateCreateRoutineRequest(body = {}, { now = new Date() } = {
     return { ok: false, error: "Request body must be a JSON object." };
   }
 
-  const templateId = body.templateId === undefined ? "" : String(body.templateId || "").trim();
-  const template = templateId ? getRoutineTemplate(templateId) : null;
-  if (templateId && !template) {
-    return { ok: false, error: `Unknown routine template: ${templateId}.` };
+  if (body.templateId) {
+    return { ok: false, error: "Provide a cloud_run workflow without a template." };
   }
 
-  let workflowInput = body.workflow;
-  if (template) {
-    workflowInput = {
-      ...template.workflow,
-      ...(isObject(body.workflow) ? body.workflow : {}),
-    };
-  }
-
-  if (!workflowInput) {
-    return {
-      ok: false,
-      error: "workflow is required when templateId is not provided.",
-    };
-  }
-
-  const workflow = normalizeWorkflow(workflowInput);
+  const workflow = normalizeWorkflow(body.workflow);
   if (!workflow.ok) return workflow;
 
   const schedule = normalizeSchedule(body.schedule);
@@ -147,12 +86,11 @@ export function validateCreateRoutineRequest(body = {}, { now = new Date() } = {
 
   const name = nonEmptyString(body.name)
     ? body.name.trim()
-    : template?.name || "Custom WebGPT routine";
+    : "Custom WebGPT routine";
 
   return {
     ok: true,
     value: {
-      templateId: templateId || "",
       name,
       enabled,
       schedule: schedule.value,

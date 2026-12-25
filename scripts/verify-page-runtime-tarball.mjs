@@ -124,6 +124,8 @@ try {
       (adapterId) => `dist/assets/adapters/${adapterId}.js`,
     ),
     "dist/manifest.json",
+    "dist/host-stage-parser.mjs",
+    "dist/host-stage-parser.LICENSE",
     "package.json",
     ...sourceFiles,
   ].sort();
@@ -165,17 +167,16 @@ try {
     }
     const selected = await readPageRuntime({
       adapterIds: [
-        "eprocure.latest_active_tenders",
-        "yelp.local",
+        "greenhouse.application",
         "ashby.application",
       ],
       expectedRuntimeAbi: PAGE_RUNTIME_ABI,
       includeWebMcp: true,
     });
-    if (selected.adapters.map(({ id }) => id).join(">") !== "yelp.local>ashby.application>eprocure.latest_active_tenders") {
+    if (selected.adapters.map(({ id }) => id).join(">") !== "ashby.application>greenhouse.application") {
       throw new Error("Adapter selection is not in canonical order");
     }
-    if (selected.layers.adapters.length !== 3 || !selected.layers.prelude.source.includes("WebGPTWebMCP")) {
+    if (selected.layers.adapters.length !== 2 || !selected.layers.prelude.source.includes("WebGPTWebMCP")) {
       throw new Error("Unexpected selected layer order");
     }
     for (const layer of selected.layers.adapters) {

@@ -56,14 +56,15 @@ export function CodexChatPanel({
   const prompt = session.codexStatus === "awaiting_user" ? session.codexPrompt : null;
   const maxLength = prompt ? 2000 : 4000;
   const canReconnect = !session.codexBindingLost || activeTabId === session.attachedTabId;
-  const readyForMessage = session.codexStatus === "idle" || session.codexStatus === "paused_read_only";
+  const readyForMessage = !session.runId ? activeTabId !== null :
+    session.codexStatus === "idle" || session.codexStatus === "paused_read_only";
   const isReady = canReconnect && !stopping && !session.running && (readyForMessage || Boolean(prompt));
   const canSend = isReady && !busyAction && draft.length <= maxLength && Boolean(draft.trim());
   const terminal = ["completed", "failed", "stopped"].includes(session.codexStatus || "");
   const terminalDetail = terminal ? session.finalResult?.summary || status : undefined;
   const terminalErrorCode = session.codexStatus === "failed" ? session.finalResult?.errorCode : undefined;
   const pauseDetail = !terminal && (session.codexWritePaused || session.codexStatus === "paused_read_only")
-    ? session.codexPauseMessage || "Codex can still read the tab while WebGPT checks the last action."
+    ? session.codexPauseMessage || "Codex can still read the tab while Patchwork checks the last action."
     : undefined;
   const bindingDetail = !terminal && session.codexBindingLost
     ? "Tab disconnected. Send a follow-up from the original tab to reconnect."

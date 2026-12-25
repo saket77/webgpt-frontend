@@ -1,30 +1,26 @@
 import { parse } from "acorn";
+import { performHostStageCdpAction } from "@webgpt-mundhada/page-runtime/host-stage-cdp";
 import {
-  BROWSER_SESSION_REVISION as browserSessionRevision, REVIEWED_WORKFLOW_REVISION as reviewedWorkflowRevision,
-  createBrowserSession, readScopedCheck, runReviewedHandler, validateReviewedArtifact,
+  HOST_STAGE_FORMAT, compileHostStage, createBrowserSession, listReviewedScopeNodes, readScopedCheck, runHostStage, runReviewedHandler, validateReviewedArtifact,
 } from "@webgpt-mundhada/page-runtime/browser-session";
 import {
-  PAGE_RUNTIME_AGGREGATE_ADAPTER_SCRIPT_FILES,
-  PAGE_RUNTIME_DIGEST,
-  PAGE_RUNTIME_IDENTITY_VERSION,
   PAGE_RUNTIME_PRELUDE_SCRIPT_FILES,
   PAGE_RUNTIME_TAIL_SCRIPT_FILES,
 } from "./contentScriptFiles.js";
 import {
   assertScopedAdapterSource, validAdapterId, validCapabilityId, validOperationName,
 } from "./codexArtifactPolicy.js";
-import { accessibleControls, inspectionError, inspectionRequest, inspectVisibleDocument } from "./codexDocumentInspection.js";
+import {
+  TARGET_RESOLUTION_LIMIT, accessibleControls, inspectionError, inspectionRequest, inspectVisibleDocument,
+  scopedTargetResolution,
+} from "./codexDocumentInspection.js";
 import { browserEffectRequest, readBrowserEffect } from "./codexBrowserEffect.js";
 import { runScopedBrowserAction, scopedInteractionRequest } from "./codexBrowserInteraction.js";
-import { blockedTeachingWrite } from "./codexVerification.js";
+import { chromeRuntimeIdentity, runtimeIdentity } from "./codexRuntimeIdentity.js";
 
 export const codexHostTransportVersion = 1;
-export const runtimeIdentity = Object.freeze({
-  runtimeAbi: "webgpt-page-runtime-iife-v1",
-  runtimeVersion: PAGE_RUNTIME_IDENTITY_VERSION,
-  runtimeDigest: PAGE_RUNTIME_DIGEST,
-});
-export const chromeRuntimeIdentity = Object.freeze({ ...runtimeIdentity, browserSessionRevision, reviewedWorkflowRevision });
+export { chromeRuntimeIdentity, runtimeIdentity };
+const { browserSessionRevision } = chromeRuntimeIdentity;
 const FILE_SEPARATOR = "\n;\n";
 const MAX_ADAPTER_SOURCE_BYTES = 160_000;
 const MAX_SCREENSHOT_BASE64 = 1024 * 1024;
@@ -40,7 +36,7 @@ class CandidateLoadError extends Error {
 }
 
 function checkCandidateSource(params) {
-  const { source, fieldKeys, adapterId, requiredCapability, requiredToolName } = params || {};
+  const { source, fieldKeys, adapterId, requiredCapability, requiredToolName, executionFormat } = params || {};
   if (typeof source !== "string" || !source.trim() || source.length > MAX_ADAPTER_SOURCE_BYTES ||
       new TextEncoder().encode(source).length > MAX_ADAPTER_SOURCE_BYTES || !Array.isArray(fieldKeys) ||
       fieldKeys.length > 32 || fieldKeys.some(key => typeof key !== "string" || !key.trim() || key.length > 160)) {
@@ -55,7 +51,11 @@ function checkCandidateSource(params) {
     contract = { adapterId, requiredCapability, requiredToolName };
   }
   try {
-    assertScopedAdapterSource(source, parse, fieldKeys, contract);
+    if (executionFormat === HOST_STAGE_FORMAT) {
+      compileHostStage(source, parse);
+    } else {
+      assertScopedAdapterSource(source, parse, fieldKeys, contract);
+    }
     return { allowed: true };
   } catch (error) {
     if (["ADAPTER_SOURCE_POLICY_REJECTED", "ADAPTER_SOURCE_SYNTAX_INVALID", "ADAPTER_DECLARATION_INVALID"].includes(error.code)) {
@@ -70,7 +70,7 @@ function sendChromeCommand(target, method, params = {}) {
 }
 
 async function readChromeAsset(file) {
-  const response = await fetch(chrome.runtime.getURL(file));
+  const response = await fetch(chrome.runtime.getURL(`compatibility/${file}`));
   if (!response.ok) throw new Error("The bundled page runtime could not load.");
   return response.text();
 }
@@ -80,7 +80,6 @@ function getLayerLoader(readAsset) {
   if (layerLoaders.has(readAsset)) return layerLoaders.get(readAsset);
   const readLayer = async files => (await Promise.all(files.map(file => readAsset(file)))).join(FILE_SEPARATOR);
   let layers;
-  let adapters;
   const loader = {
     loadLayers() {
       layers ??= Promise.all([
@@ -92,20 +91,9 @@ function getLayerLoader(readAsset) {
       });
       return layers;
     },
-    loadBundledAdapters() {
-      adapters ??= readLayer(Object.values(PAGE_RUNTIME_AGGREGATE_ADAPTER_SCRIPT_FILES)).catch(error => {
-        adapters = undefined;
-        throw error;
-      });
-      return adapters;
-    },
   };
   layerLoaders.set(readAsset, loader);
   return loader;
-}
-
-export async function preloadCodexRuntime() {
-  await getLayerLoader(readChromeAsset).loadLayers();
 }
 
 function inScope(url, scope) {
@@ -152,83 +140,20 @@ async function validateCandidate(candidate, url, acceptance) {
     throw new CandidateLoadError("validation", "ADAPTER_ACCEPTANCE_INVALID", "The verification input belongs to a different reviewed tool.");
   }
   const { reviewedTool } = candidate;
+  if (reviewedTool.executionFormat === HOST_STAGE_FORMAT) {
+    try {
+      return compileHostStage(candidate.source, parse);
+    } catch {
+      throw new CandidateLoadError("validation", "ADAPTER_SOURCE_POLICY_REJECTED",
+        "The reviewed stage program is outside the supported browser tool contract.");
+    }
+  }
   const checks = reviewedTool.workflow?.stages.flatMap(stage => [...stage.checks, ...(stage.controls || [])]) ?? reviewedTool.checks;
   const policy = checkCandidateSource({ source: candidate.source,
     fieldKeys: [...new Set(checks.map(check => check.fieldKey))],
     adapterId: candidate.adapterId, requiredCapability: candidate.requiredCapability, requiredToolName: candidate.requiredToolName,
   });
   if (!policy.allowed) throw new CandidateLoadError("validation", policy.code, policy.reason);
-}
-
-export async function resolveAndMountAdapters({
-  registryUrl, registryId, credential, hostKind, binding, runtimeIdentity: boundIdentity, signal, mount,
-}) {
-  const endpoint = URL.canParse(registryUrl) ? new URL(registryUrl) : null;
-  const page = URL.canParse(binding?.url) ? new URL(binding.url) : null;
-  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(endpoint?.hostname);
-  if (!endpoint || !(endpoint.protocol === "https:" || endpoint.protocol === "http:" && loopback) ||
-      endpoint.pathname !== "/adapter-registry/resolve" || endpoint.username || endpoint.password ||
-      endpoint.search || endpoint.hash || typeof credential !== "string" || !credential || /\s/u.test(credential)) {
-    throw new Error("The WebGPT adapter registry connection is invalid.");
-  }
-  if (hostKind !== "chrome" || !page || !["http:", "https:"].includes(page.protocol) ||
-      page.username || page.password || (binding.origin !== undefined && page.origin !== binding.origin) ||
-      !Number.isSafeInteger(binding.tabId) || binding.tabId < 0 ||
-      typeof binding.documentId !== "string" || !binding.documentId ||
-      !Object.entries(chromeRuntimeIdentity).every(([field, value]) => boundIdentity?.[field] === value) ||
-      typeof mount !== "function") {
-    throw new Error("The WebGPT adapter registry requires a bound browser document and runtime.");
-  }
-
-  const requestSignal = AbortSignal.any([AbortSignal.timeout(10_000), ...(signal ? [signal] : [])]);
-  const { tabId, documentId, url } = binding;
-  let response;
-  let body;
-  try {
-    response = await fetch(endpoint, {
-      method: "POST", redirect: "error", cache: "no-store", credentials: "omit", signal: requestSignal,
-      headers: { "content-type": "application/json", authorization: `Bearer ${credential}`,
-        ...(registryId && { "x-webgpt-registry-id": registryId }) },
-      body: JSON.stringify({ host: hostKind, browserContext: { tabId, documentId, url,
-        runtimeIdentity: chromeRuntimeIdentity } }),
-    });
-    if (response.ok) body = await response.json();
-  } catch {
-    signal?.throwIfAborted();
-    // Fetch errors can include connection details.
-  }
-  if (body?.ok !== true || !Array.isArray(body.adapters)) {
-    throw new Error("The WebGPT adapter registry did not return approved adapters.");
-  }
-
-  const ids = new Set();
-  const tools = new Set();
-  for (const candidate of body.adapters) {
-    signal?.throwIfAborted();
-    await validateCandidate(candidate, page.href);
-    if (ids.has(candidate.adapterId) || tools.has(candidate.requiredToolName)) {
-      throw new Error("The WebGPT adapter registry returned an incompatible adapter scope.");
-    }
-    ids.add(candidate.adapterId);
-    tools.add(candidate.requiredToolName);
-  }
-
-  for (const candidate of body.adapters) {
-    signal?.throwIfAborted();
-    const receipt = await mount(candidate);
-    if (receipt?.mounted !== true || receipt.adapterSha256 !== candidate.sha256) {
-      throw new Error("The WebGPT browser did not confirm the approved adapter mount.");
-    }
-  }
-  signal?.throwIfAborted();
-  return body.adapters;
-}
-
-function scopedObservation(state, tools, adapterIds) {
-  return {
-    ...state, connectorTools: tools,
-    ...(adapterIds.length && { adapterInfo: { ...state.adapterInfo, activeAdapterIds: adapterIds } }),
-  };
 }
 
 function verificationReceipt(candidate, evidence) {
@@ -253,60 +178,12 @@ function sameReviewedArtifact(left, right) {
   return Boolean(left && right && ["draftId", "sha256", "reviewedToolSha256"].every(key => left[key] === right[key]));
 }
 
-function linkScope(destination, navigation) {
-  return navigation.transitions?.some(rule => rule.toUrl ? rule.toUrl === destination.href
-    : inScope(destination.href, { origin: navigation.origin, pathPrefix: rule.toPathPrefix }));
-}
-
-// Synchronous dispatch lets the execution receipt arrive before Chrome tears
-// down the old JavaScript world.
-function dispatchNavigation(state, action, navigation) {
-  const result = (error, code) => ({
-    ok: !error, results: [{ action: { type: action.type, targetId: action.targetId },
-      result: { ok: !error, ...(code && { code }) } }],
-    ...(error && { error }),
-  });
-  const permitted = href => {
-    const url = new URL(href, location.href);
-    return ["http:", "https:"].includes(url.protocol) && url.origin === navigation.origin && !url.username && !url.password &&
-      (navigation.mode === "exploration" || navigation.transitions.some(rule => rule.toUrl ? rule.toUrl === url.href
-        : rule.toPathPrefix === "/" || url.pathname === rule.toPathPrefix || url.pathname.startsWith(rule.toPathPrefix + "/")));
-  };
-  if (action.type === "goto") {
-    if (navigation.mode === "exploration" || !permitted(action.url)) {
-      return result("The destination is outside the approved transition.", "BROWSER_NAVIGATION_DESTINATION_OUT_OF_SCOPE");
-    }
-    location.assign(action.url);
-    return result();
-  }
-  const matches = state.controls.filter(control => control.id === action.targetId);
-  if (matches.length !== 1 || !matches[0].selector || matches[0].visible === false || matches[0].enabled === false) {
-    return result("The navigation control is unavailable.", "BROWSER_NAVIGATION_CONTROL_UNAVAILABLE");
-  }
-  const elements = document.querySelectorAll(matches[0].selector);
-  const element = elements[0];
-  const anchor = element?.closest("a");
-  const anchorTarget = anchor?.getAttribute("target") || document.querySelector("base[target]")?.getAttribute("target");
-  if (elements.length !== 1 || !(element instanceof HTMLElement) || !element.getClientRects().length ||
-      getComputedStyle(element).visibility !== "visible" || element.closest('[inert],[aria-disabled="true"]') ||
-      (anchor && (!anchor.hasAttribute("href") || !permitted(anchor.href) ||
-        anchor.hasAttribute("download") || (anchorTarget && anchorTarget.toLowerCase() !== "_self"))) ||
-      (element instanceof HTMLButtonElement && (element.disabled || (element.form && element.type !== "button"))) ||
-      element instanceof HTMLInputElement || /(?:^|\b)(?:submit|send|publish|pay|delete)(?:\b|$)/iu.test(
-        [matches[0].label, matches[0].ariaLabel, element.textContent].join(" "))) {
-    return result("The navigation control is outside the approved transition.", "BROWSER_NAVIGATION_CONTROL_RESTRICTED");
-  }
-  element.click();
-  return result();
-}
-
 export function createCodexPageRuntime({
-  goal, primary, requireDocument, openVerification, performNavigation, isStopped,
+  primary, requireDocument, openVerification, performNavigation, isStopped,
   sendCommand = sendChromeCommand, readAsset = readChromeAsset, frameInspectionDriver,
 }) {
-  const { loadLayers, loadBundledAdapters } = getLayerLoader(readAsset);
+  const { loadLayers } = getLayerLoader(readAsset);
   let current = primary;
-  let currentGoal = goal;
   let teaching = false;
   let preview;
   let previewOperationId;
@@ -408,14 +285,9 @@ export function createCodexPageRuntime({
     const target = current;
     const before = await checkDocument(target);
     const sameDocument = frame => before.documentId === frame.documentId && before.url === frame.url;
-    const capture = quality => sendCommand(target, "Page.captureScreenshot", {
-      format: "jpeg", quality, fromSurface: true, captureBeyondViewport: false,
+    const { data } = await sendCommand(target, "Page.captureScreenshot", {
+      format: "jpeg", quality: 55, fromSurface: true, captureBeyondViewport: false,
     });
-    let { data } = await capture(55);
-    if (typeof data === "string" && data.length > MAX_SCREENSHOT_BASE64) {
-      if (!sameDocument(await checkDocument(target))) throw new Error("The selected browser document changed.");
-      ({ data } = await capture(25));
-    }
     if (!sameDocument(await checkDocument(target))) throw new Error("The selected browser document changed.");
     if (typeof data !== "string" || !data || data.length > MAX_SCREENSHOT_BASE64) {
       throw new Error("Chrome did not return a bounded browser screenshot.");
@@ -429,47 +301,41 @@ export function createCodexPageRuntime({
     const stale = () => inspectionError("BROWSER_INSPECTION_DOCUMENT_STALE", "The selected browser document changed during inspection.");
     const before = await checkDocument(target).catch(() => { throw stale(); });
     const storage = local(target);
-    const saved = storage.observation;
     const binding = { tabId: target.tabId, documentId: before.documentId, url: before.url };
     const { framePath = [], shadowHosts = [] } = options;
     const unavailableFrame = () => inspectionError("BROWSER_INSPECTION_FRAME_UNAVAILABLE", "The requested same-origin frame is unavailable.");
     if (framePath.length && !frameInspectionDriver) throw unavailableFrame();
     const scoped = framePath.length > 0 || shadowHosts.length > 0;
-    const compatible = !scoped && saved?.binding.documentId === binding.documentId && saved.binding.url === binding.url;
-    const controls = compatible ? (saved.state.controls || []).flatMap(({ id, selector, visible, enabled }) =>
-      typeof id === "string" && typeof selector === "string" && selector.length <= 1_000 && visible !== false && enabled !== false
-        ? [{ id, selector }] : []) : [];
     const resolveFrame = () => frameInspectionDriver.resolveFrame(target, framePath).catch(error => {
       throw error.code === "FRAME_DOCUMENT_STALE" ? stale() : unavailableFrame();
     });
     const frame = framePath.length ? await resolveFrame() : undefined;
-    const expression = `(${inspectVisibleDocument})(${JSON.stringify({ ...options, controls })})`;
     let inspection;
-    try {
-      if (frame) {
-        inspection = await frameInspectionDriver.evaluate(target, frame, expression);
-      } else {
-        storage.inspectionWorld ??= makeWorld(target);
-        inspection = await evaluate(target, await storage.inspectionWorld, expression);
-      }
-    } catch (error) {
-      storage.inspectionWorld = undefined;
-      if (error.code === "FRAME_DOCUMENT_STALE") throw stale();
-      const code = "BROWSER_INSPECTION_DOM_UNAVAILABLE";
-      if (!options.accessibility) throw inspectionError(code, "Chrome could not read the requested DOM scope.");
-      inspection = { elements: [], examined: 0, truncated: false, documentInspectionUnavailable: true, documentInspectionCode: code };
-    }
-    if (inspection?.invalidSelector) throw inspectionError("BROWSER_INSPECTION_INVALID_SELECTOR", "The document inspection CSS selector is invalid.");
-    if (inspection?.shadowScopeUnavailable) throw inspectionError("BROWSER_INSPECTION_SHADOW_UNAVAILABLE", "The requested open shadow root is unavailable.");
-    if (!Array.isArray(inspection?.elements)) throw inspectionError("BROWSER_INSPECTION_DOM_UNAVAILABLE", "Chrome could not read the requested DOM scope.");
     if (options.accessibility) {
       try {
         const { nodes } = await sendCommand(target, "Accessibility.getFullAXTree", { frameId: frame?.frameId ?? target.frameId });
         if (!Array.isArray(nodes)) throw new Error("Chrome did not return an accessibility tree.");
-        inspection.accessibility = accessibleControls(nodes, options.query, options.limit);
+        inspection = { accessibility: accessibleControls(nodes, options.query, options.limit) };
       } catch {
-        inspection.accessibilityUnavailable = true;
+        inspection = { accessibilityUnavailable: true };
       }
+    } else {
+      const expression = `(${inspectVisibleDocument})(${JSON.stringify(options)})`;
+      try {
+        if (frame) {
+          inspection = await frameInspectionDriver.evaluate(target, frame, expression);
+        } else {
+          storage.inspectionWorld ??= makeWorld(target);
+          inspection = await evaluate(target, await storage.inspectionWorld, expression);
+        }
+      } catch (error) {
+        storage.inspectionWorld = undefined;
+        if (error.code === "FRAME_DOCUMENT_STALE") throw stale();
+        throw inspectionError("BROWSER_INSPECTION_DOM_UNAVAILABLE", "Chrome could not read the requested DOM scope.");
+      }
+      if (inspection?.invalidSelector) throw inspectionError("BROWSER_INSPECTION_INVALID_SELECTOR", "The document inspection CSS selector is invalid.");
+      if (inspection?.shadowScopeUnavailable) throw inspectionError("BROWSER_INSPECTION_SHADOW_UNAVAILABLE", "The requested open shadow root is unavailable.");
+      if (!Array.isArray(inspection?.elements)) throw inspectionError("BROWSER_INSPECTION_DOM_UNAVAILABLE", "Chrome could not read the requested DOM scope.");
     }
     const after = await checkDocument(target).catch(() => { throw stale(); });
     if (target !== current || after.documentId !== binding.documentId || after.url !== binding.url) {
@@ -481,7 +347,6 @@ export function createCodexPageRuntime({
         throw stale();
       }
     }
-    if (compatible) binding.observationId = saved.binding.observationId;
     return { binding, ...(scoped && { scope: { framePath, shadowHosts } }),
       ...(frame && { scopeBinding: { frameId: frame.frameId, loaderId: frame.loaderId } }), ...inspection };
   }
@@ -522,14 +387,6 @@ export function createCodexPageRuntime({
     return { operationId: params.operationId, binding, checks: results };
   }
 
-  async function mount(target, source, label) {
-    const [prelude, tail] = await loadLayers();
-    const contextId = await makeWorld(target);
-    const script = [prelude, ...(source ? [source] : []), tail, "void 0"].join(FILE_SEPARATOR);
-    await evaluate(target, contextId, `${script}\n//# sourceURL=webgpt-codex://runtime/${label}.js`);
-    return contextId;
-  }
-
   function reviewedDriver(target, definition) {
     const { candidate } = definition;
     if (!frameInspectionDriver) throw new Error("The reviewed tool needs a frame-aware browser host.");
@@ -539,8 +396,44 @@ export function createCodexPageRuntime({
     return {
       readBinding: () => readBinding(target),
       resolveFrame: (framePath, realm) => driver.resolveFrame(target, framePath, realm === "execution" ? frameVersion : realm),
-      readCheck: (frame, check, salt) => driver.evaluate(target, frame, `(${readScopedCheck})(${JSON.stringify(check)},${JSON.stringify(salt)})`),
-      async invoke(frame, { artifact, tool, input, checks, navigation, navigating, workflow }) {
+      listScopes: (frame, descriptor) => driver.listNodeIds(target, frame,
+        `(${listReviewedScopeNodes})(${JSON.stringify(descriptor)})`),
+      readCheck: (frame, check, salt, scopeId) => driver.evaluate(target, frame,
+        `(${readScopedCheck})(${JSON.stringify(check)},${JSON.stringify(salt)}${scopeId === undefined ? "" : ", scopeRoot"})`, { scopeId }),
+      async invoke(frame, { artifact, tool, input, checks, navigation, navigating, workflow, scopeId }) {
+        if (artifact.reviewedTool.executionFormat === HOST_STAGE_FORMAT) {
+          definition.compiled ??= compileHostStage(artifact.source, parse);
+          let navigationInterruption;
+          const result = await runHostStage(definition.compiled, {
+            input, workflow, tool, checks,
+            async operation(kind, descriptor, value) {
+              if (kind === "read") {
+                if (tool.openScope) throw new Error("The opening action has not bound its reviewed scope yet.");
+                const witness = await driver.resolveFrame(target, descriptor.framePath || [], "witness");
+                return driver.evaluate(target, witness,
+                  `(${readScopedCheck})(${JSON.stringify(descriptor)},${JSON.stringify(witnessSalt)}${scopeId === undefined ? "" : ", scopeRoot"})`, { scopeId });
+              }
+              const payload = { tool, checks, navigation, workflow, operation: { kind, fieldKey: descriptor.fieldKey, value } };
+              try {
+                const receipt = await performHostStageCdpAction({
+                  evaluate: expression => driver.evaluate(target, frame, expression, { navigating, scopeId }),
+                  send: (method, arguments_) => sendCommand(target, method, arguments_),
+                  payload, scopeId,
+                });
+                if (receipt?.ok !== true || receipt.attempts) {
+                  throw new Error("Chrome blocked the reviewed browser operation.");
+                }
+              } catch (error) {
+                if (navigating && /execution context was destroyed|cannot find context with specified id|inspected target navigated or closed/iu.test(error.message)) {
+                  navigationInterruption = error;
+                }
+                throw error;
+              }
+            },
+          });
+          if (navigationInterruption) throw navigationInterruption;
+          return result;
+        }
         const [prelude, tail] = await loadLayers();
         const action = { ...input, type: tool.name };
         const expression = `(() => {
@@ -563,7 +456,6 @@ export function createCodexPageRuntime({
         return outcome;
       },
       landingTarget: () => landingTarget,
-      project: () => observe(target),
     };
   }
 
@@ -575,13 +467,15 @@ export function createCodexPageRuntime({
     const { candidate, acceptance } = definition;
     const verifying = phase === "preview" || fresh?.definition === definition;
     const driver = reviewedDriver(target, definition);
-    local(target).observation = null;
     const proof = await browserSession.invokeReviewedTool({
       artifact: candidate, input, operationId: params.operationId, expectedBinding: params.binding,
       authority: { mode: verifying ? "preview" : "active", sha256: candidate.sha256,
         reviewedToolSha256: candidate.reviewedToolSha256,
         ...(verifying && { input: acceptance.input, choiceIds: acceptance.choiceIds }) },
       navigation: params.navigation, driver,
+      allowPreviewResume: phase === "preview" && params.allowPreviewResume === true,
+      resumePreflight: phase === "preview" && params.resumePreflight === true,
+      startStage: params.startStage,
     });
     if (proof.status === "uncertain" && typeof params.operationId === "string") {
       reviewedAttempts.set(params.operationId, { target, definition, phase });
@@ -593,11 +487,13 @@ export function createCodexPageRuntime({
 
   function reviewedReceipt(candidate, proof) {
     return verificationReceipt(candidate, {
-      status: proof.status === "verified" ? "passed" : proof.status === "uncertain" ? "uncertain" : "failed",
+      status: proof.status === "verified" ? "passed"
+        : ["uncertain", "preflight_retry", "preflight_blocked"].includes(proof.status) ? proof.status : "failed",
       checks: proof.checks || [], reason: proof.code,
       ...(proof.workflow && { workflow: proof.workflow }),
       ...(proof.failedStage && { failedStage: proof.failedStage }),
-      ...(proof.status === "blocked" && { stage: "preconditions", code: proof.code }),
+      ...(proof.failedCheck && { failedCheck: proof.failedCheck }),
+      ...(["blocked", "preflight_retry", "preflight_blocked"].includes(proof.status) && { stage: "preconditions", code: proof.code }),
       browserSessionRevision, reviewedToolSha256: candidate.reviewedToolSha256,
     });
   }
@@ -605,7 +501,6 @@ export function createCodexPageRuntime({
   function reviewedOutput(proof, target) {
     return {
       ...(proof.browserBinding?.documentId && { binding: proof.browserBinding }), runtimeIdentity: hostRuntimeIdentity,
-      ...(proof.observation || {}),
       ...(proof.navigation && { navigation: proof.navigation }),
       ...(proof.workflow && { workflow: proof.workflow }),
       ...(target && { target }),
@@ -630,61 +525,23 @@ export function createCodexPageRuntime({
     };
   }
 
-  async function reviewedAction(target, params, live) {
-    const scoped = reviewedDefinitions(target, live.url);
-    const actions = params.actions;
-    const definitions = scoped.filter(({ candidate }) => actions.some(action => candidate.requiredToolName === action?.type));
-    if (!definitions.length && !params.reviewedArtifact) return null;
-    const definition = definitions[0];
-    if (actions.length !== 1 || definitions.length > 1) {
-      throw new Error("A reviewed adapter tool runs in its own action batch.");
+  async function invokeReviewedTool(params) {
+    const live = await readBinding(current);
+    if (!params.binding || ["tabId", "documentId", "url"].some(key => params.binding[key] !== live[key])) {
+      throw new Error("The reviewed tool targets a different browser document.");
     }
-    if (!definition || params.reviewedArtifact && !sameReviewedArtifact(definition.candidate, params.reviewedArtifact)) {
-      throw new Error("The requested reviewed tool is unavailable in this browser document.");
-    }
-    const { candidate } = definition;
-    const { type: _type, ...input } = actions[0];
+    const { input, reviewedArtifact } = params;
+    const definition = reviewedDefinitions(current, live.url).find(({ candidate }) =>
+      candidate.requiredToolName === params.name && sameReviewedArtifact(candidate, reviewedArtifact));
+    if (!definition) throw new Error("The requested reviewed tool is unavailable in this browser document.");
     if (fresh && (fresh.definition !== definition || !sameJson(input, fresh.acceptance.input) ||
         fresh.reviewedEffect && fresh.reviewedEffect.operationId !== params.operationId)) {
       throw new Error("Fresh verification must repeat the exact approved candidate action once.");
     }
-    const { proof, target: landing } = await runReviewed(target, definition, input, { ...params, binding: params.binding ?? live }, "action");
+    const { candidate } = definition;
+    const { proof, target: landing } = await runReviewed(current, definition, input, params, "action");
     if (fresh && proof.status === "verified") fresh.reviewedEffect = { operationId: params.operationId };
     return { ...reviewedOutput(proof, landing), execution: reviewedExecution(candidate, proof, params.operationId) };
-  }
-
-  async function observe(target = current) {
-    const storage = local(target);
-    const { url, documentId } = await checkDocument(target);
-    if (teaching) storage.teachingWorld ||= mount(target, null, "teaching");
-    else storage.baseWorld ||= (async () => mount(target, await loadBundledAdapters(), "bundled"))();
-    const contextId = await (teaching ? storage.teachingWorld : storage.baseWorld);
-    const baseState = await evaluate(target, contextId, `(() => {
-      const state = globalThis.WebGPTExtractState(${JSON.stringify({ goal: currentGoal, step: 1 })});
-      const routes = globalThis.WebGPTContentAdapters.getPrivateToolRoutes();
-      state.connectorTools = (state.connectorTools || []).filter(tool => {
-        const route = routes[tool.name];
-        return globalThis.WebGPTConnectorTools.has(tool.name) &&
-          (!route || (route.realm === "page" && route.requiresAuthorization !== true));
-      });
-      return state;
-    })()`);
-    const definitions = reviewedDefinitions(target, url);
-    const mountedTools = reviewedCatalog(definitions);
-    const names = new Set(mountedTools.map(({ name }) => name));
-    if (names.size !== mountedTools.length) throw new Error("Two verified adapters expose the same tool name.");
-    const adapterIds = [...(baseState.adapterInfo?.activeAdapterIds || []), ...definitions.map(({ candidate }) => candidate.adapterId)];
-    const connectorTools = new Map((baseState.connectorTools || []).map(tool => [tool.name, tool]));
-    for (const { name, description, inputSchema } of mountedTools) {
-      connectorTools.set(name, { name, description, parameters: inputSchema });
-    }
-    const after = await checkDocument(target);
-    if (after.url !== url) throw new Error("The browser location changed during observation.");
-    const binding = { tabId: target.tabId, documentId, url, observationId: crypto.randomUUID() };
-    const state = scopedObservation(baseState, [...connectorTools.values()], [...new Set(adapterIds)]);
-    storage.observation = { state, binding, contextId, names };
-    browserSession.rememberObservation(binding);
-    return { state, binding, runtimeIdentity: hostRuntimeIdentity, mountedTools };
   }
 
   async function executeBound(target, from, navigation, dispatch, { reviewed = false } = {}) {
@@ -709,7 +566,8 @@ export function createCodexPageRuntime({
     if (!matchesBinding(params.binding)) throw new Error("The scoped action targets a different browser document.");
     if (Boolean(navigation) !== (action.expectNavigation === true) || navigation &&
         (navigation.mode !== "exploration" || !matchesBinding(navigation.from) || navigation.origin !== target.origin ||
-          navigation.transitions !== undefined || typeof navigation.from.observationId !== "string" || !navigation.from.observationId)) {
+          navigation.transitions !== undefined || typeof params.operationId !== "string" ||
+          !params.operationId || navigation.from.operationId !== params.operationId)) {
       throw new Error("The scoped action has no matching live navigation approval.");
     }
     if (!Array.isArray(protectedFields) || protectedFields.length > 32 ||
@@ -737,32 +595,35 @@ export function createCodexPageRuntime({
         "BROWSER_INTERACTION_SCOPE_UNAVAILABLE" });
     }
 
-    storage.observation = null;
     browserSession.invalidate();
+    const evaluateInScope = (expression, navigating = false) => frame
+      ? frameInspectionDriver.evaluate(target, frame, expression, { navigating })
+      : evaluate(target, contextId, expression, navigating);
     const expression = `(${runScopedBrowserAction})(${JSON.stringify({
       action, expectedUrl: frame?.url ?? binding.url, origin: target.origin, protectedFields,
     })})`;
     try {
-      const outcome = await executeBound(target, navigation?.from ?? binding, navigation, navigating => frame
-        ? frameInspectionDriver.evaluate(target, frame, expression, { navigating })
-        : evaluate(target, contextId, expression, navigating));
+      const outcome = await executeBound(target, navigation?.from ?? binding, navigation,
+        navigating => evaluateInScope(expression, navigating));
       const live = await readBinding(target);
       const actionResult = outcome.confirmedNavigation ? { ok: true } : outcome.result;
       if (typeof actionResult?.ok !== "boolean") throw new Error("Chrome returned no action result.");
       let targetResolution;
-      if (actionResult.code === "BROWSER_INTERACTION_TARGET_AMBIGUOUS" && matchesBinding(live)) {
-        const { selector, framePath, shadowHosts } = action;
-        const inspection = await inspectDocument({ selector, framePath, shadowHosts, limit: 8 }).catch(() => null);
-        if (inspection && matchesBinding(inspection.binding)) {
-          targetResolution = {
-            selectorMatchCount: inspection.selectorMatchCount, truncated: inspection.truncated,
-            candidates: inspection.elements.filter(element => typeof element.selector === "string" && !element.disabled)
-              .map(({ selector, selectorKind, tag, role, name, context, inViewport }) =>
-                ({ selector, selectorKind, tag, role, name, context, inViewport, framePath, shadowHosts })),
-          };
+      if (actionResult.code === "BROWSER_INTERACTION_TARGET_AMBIGUOUS" && target === current && matchesBinding(live)) {
+        try {
+          const { selector, shadowHosts } = action;
+          const options = { selector, shadowHosts, limit: TARGET_RESOLUTION_LIMIT };
+          const inspection = await evaluateInScope(`location.href === ${JSON.stringify(frame?.url ?? binding.url)}
+            ? (${inspectVisibleDocument})(${JSON.stringify(options)}) : null`);
+          if (target === current && matchesBinding(await readBinding(target))) {
+            targetResolution = scopedTargetResolution(inspection, action);
+          }
+        } catch {
+          // The action was already blocked. A stale or unavailable scope cannot add candidates.
         }
       }
-      return { ...receipt(actionResult, live), ...(targetResolution && { targetResolution }),
+      return { ...receipt(actionResult, live),
+        ...(targetResolution && { targetResolution }),
         ...(outcome.navigation && { navigation: outcome.navigation }),
         ...(outcome.target && { target: outcome.target }) };
     } catch {
@@ -770,11 +631,11 @@ export function createCodexPageRuntime({
     }
   }
 
-  async function recoverVerification(operationId) {
+  async function recoverVerification(operationId, scopeConfirmed) {
     const unknown = { recoveryId: operationId, status: "unknown", checks: [] };
     const reviewed = reviewedAttempts.get(operationId);
     if (reviewed?.target === current) {
-      const proof = await browserSession.recover(operationId);
+      const proof = await browserSession.recover(operationId, { scopeConfirmed });
       if (!proof?.ok) return { ...unknown, checks: proof?.checks || [] };
       const { definition, phase } = reviewed;
       const { candidate } = definition;
@@ -792,74 +653,8 @@ export function createCodexPageRuntime({
     return unknown;
   }
 
-  async function runOrdinary(target, observation, actions, navigation) {
-    if (fresh) throw new Error("Fresh verification requires the approved named adapter action.");
-    const available = new Set((observation.state.connectorTools || [])
-      .filter(tool => !observation.names.has(tool.name)).map(tool => tool.name));
-    for (const action of actions) {
-      if (!action || typeof action !== "object" || Array.isArray(action) ||
-          Object.hasOwn(action, "executor") || Object.hasOwn(action, "__webgptAuthorizationToken") ||
-          (!genericActions.has(action.type) && !available.has(action.type))) {
-        throw new Error("The action has no executable route in this observation.");
-      }
-      if (action.type === "goto") {
-        const destination = new URL(action.url, observation.binding.url);
-        if (!navigation || destination.origin !== target.origin || !linkScope(destination, navigation)) {
-          throw new Error("Navigation must stay within the reviewed workflow.");
-        }
-      }
-    }
-    const last = actions.at(-1);
-    const exploring = navigation?.mode === "exploration";
-    if (exploring) {
-      const { tabId, url, documentId, observationId } = observation.binding;
-      const from = navigation.from;
-      if (!teaching || target !== primary || navigation.origin !== target.origin || navigation.transitions !== undefined ||
-          from?.url !== url || from.documentId !== documentId || from.observationId !== observationId ||
-          (from.tabId !== undefined && from.tabId !== tabId) ||
-          last.type !== "click" || last.expectNavigation !== true) {
-        throw new Error("Exploration navigation requires a current observed click in the teaching tab.");
-      }
-    }
-    if (navigation && !["click", "goto"].includes(last.type)) throw new Error("The operation has no typed navigation action.");
-    try {
-      let earlier = actions.slice(0, -1);
-      let completed;
-      if (exploring && earlier.length) {
-        completed = await evaluate(target, observation.contextId,
-          `globalThis.WebGPTRunner.runActions(${JSON.stringify(observation.state)},${JSON.stringify(earlier)})`);
-        if (!completed?.ok) return { execution: completed };
-        earlier = [];
-      }
-      const outcome = await executeBound(target, observation.binding, navigation, navigating => evaluate(target, observation.contextId,
-        navigating
-          ? `(async () => {
-              const state = ${JSON.stringify(observation.state)};
-              const earlier = ${JSON.stringify(earlier)};
-              const completed = earlier.length ? await globalThis.WebGPTRunner.runActions(state, earlier) : { ok: true, results: [] };
-              if (!completed.ok) return completed;
-              const last = (${dispatchNavigation})(state, ${JSON.stringify(last)}, ${JSON.stringify(navigation)});
-              return { ...last, results: [...completed.results, ...last.results] };
-            })()`
-          : `globalThis.WebGPTRunner.runActions(${JSON.stringify(observation.state)},${JSON.stringify(actions)})`,
-        navigating));
-      // The new document itself can confirm the final click's navigation when
-      // Chrome tears down its execution context before returning the receipt.
-      const actionReceipt = exploring && outcome.confirmedNavigation
-        ? { ok: true, results: [{ action: { type: last.type, targetId: last.targetId }, result: { ok: true } }] }
-        : outcome.result;
-      const execution = completed
-        ? { ...actionReceipt, results: [...completed.results, ...(actionReceipt?.results || [])] }
-        : actionReceipt;
-      return { execution, navigation: outcome.navigation, target: outcome.target };
-    } catch {
-      return { execution: { ok: false, uncertain: true, code: "BROWSER_ACTION_RECEIPT_UNAVAILABLE" } };
-    }
-  }
-
   return {
     invalidate(event) {
-      local(current).observation = null;
       verifiedFresh = undefined;
       browserSession.invalidate(event);
     },
@@ -870,7 +665,7 @@ export function createCodexPageRuntime({
       if (method === "capture_screenshot") return browserSession.run(captureScreenshot);
       if (method === "inspect_document") return browserSession.run(() => inspectDocument(params));
       if (method === "inspect_browser_effect") return browserSession.run(() => inspectBrowserEffect(params));
-      if (method === "recover_verification") return recoverVerification(params.operationId);
+      if (method === "recover_verification") return recoverVerification(params.operationId, params.scopeConfirmed === true);
       if (method === "settle_adapter_verification") {
         if (!preview || params.operationId !== previewOperationId || !["activated", "abandoned"].includes(params.outcome)) {
           return { settled: false };
@@ -891,9 +686,8 @@ export function createCodexPageRuntime({
         teaching = false;
         return { settled: true };
       }
-      if (typeof params.goal === "string" && params.goal.trim()) currentGoal = params.goal;
       if (typeof params.teaching === "boolean") teaching = params.teaching;
-      if (method === "observe") return browserSession.run(() => observe());
+      if (method === "run_reviewed_tool") return invokeReviewedTool(params);
       if (method === "interact_browser") return browserSession.run(() => interactBrowser(params));
       if (method === "list_site_tools") {
         const binding = await readBinding(current);
@@ -905,8 +699,7 @@ export function createCodexPageRuntime({
             loadedDefinitions(current).delete(id);
           }
         }
-        local(current).observation = null;
-        return { unloaded: true };
+          return { unloaded: true };
       }
       if (method === "load_adapter") {
         const { candidate, acceptance, mountOnly } = params;
@@ -918,12 +711,12 @@ export function createCodexPageRuntime({
         } else if (fresh) {
           throw new Error("The fresh tab can only load the adapter under verification.");
         }
-        if (mountOnly === true) local(current).observation = null;
         const existing = params.verification === true ? undefined : loadedDefinitions(current).get(candidate?.adapterId);
-        const definition = existing && sameJson(existing, { candidate, acceptance }) ? existing : { candidate, acceptance };
+        const definition = existing && sameJson(existing.candidate, candidate) && sameJson(existing.acceptance, acceptance)
+          ? existing : { candidate, acceptance };
         if (!frameInspectionDriver) throw new Error("The reviewed tool needs a frame-aware browser host.");
         const binding = await readBinding(current);
-        await validateCandidate(candidate, binding.url, acceptance);
+        definition.compiled = await validateCandidate(candidate, binding.url, acceptance);
         loadedDefinitions(current).set(candidate.adapterId, definition);
         if (mountOnly === true) return { mounted: true, adapterSha256: candidate.sha256 };
         if (fresh) fresh.definition = definition;
@@ -950,7 +743,7 @@ export function createCodexPageRuntime({
             "The reviewed tool needs a frame-aware browser host.");
           if (!acceptance) throw new CandidateLoadError("validation", "ADAPTER_ACCEPTANCE_INVALID",
             "Candidate preview needs exact reviewed test input.");
-          await validateCandidate(candidate, binding.url, acceptance);
+          definition.compiled = await validateCandidate(candidate, binding.url, acceptance);
           const { proof, target } = await runReviewed(current, definition, acceptance.input,
             { ...params, binding: params.binding ?? binding }, "preview");
           if (proof.status === "verified") {
@@ -1017,50 +810,7 @@ export function createCodexPageRuntime({
         }
         return output;
       }
-      if (method !== "run_actions") throw new Error("Unsupported Chrome host operation.");
-      const storage = local(current);
-      const observation = storage.observation;
-      const document = await readBinding(current);
-      if (Array.isArray(params.actions) && params.actions.length) {
-        const reviewed = await reviewedAction(current, params, document);
-        if (reviewed) return reviewed;
-      }
-      if (browserSession.hasUncertainWrite) throw new Error("Verify the previous reviewed write before using another browser action.");
-      if (!observation || observation.binding.observationId !== (params.observationId ?? params.binding?.observationId) ||
-          observation.binding.url !== document.url || !Array.isArray(params.actions) ||
-          params.actions.length < 1 || params.actions.length > 16) {
-        throw new Error("Use the fresh observation for this exact browser document.");
-      }
-      browserSession.assertObservation(observation.binding.observationId, document);
-      storage.observation = null;
-      if (teaching && params.protectedFields !== undefined) {
-        const { actions, protectedFields } = params;
-        if (!Array.isArray(protectedFields) || protectedFields.length > 32 ||
-            protectedFields.some(selector => typeof selector !== "string" || !selector.trim() || selector.length > 1200)) {
-          throw new Error("The teaching run has invalid protected verification fields.");
-        }
-        if (protectedFields.length && actions.some(action => ["fill", "press"].includes(action?.type))) {
-          const targets = actions.map(action => ({ type: action?.type, targetId: action?.targetId, key: action?.key }));
-          const blocked = await evaluate(current, observation.contextId,
-            `(${blockedTeachingWrite})(${JSON.stringify(observation.state)},${JSON.stringify(targets)},${JSON.stringify(protectedFields)})`);
-          if (blocked >= 0) {
-            const code = "TEACHING_VERIFICATION_FIELD_PROTECTED";
-            return { ...await observe(), execution: { ok: false, code, results: targets.map(({ type, targetId }, index) => ({
-              action: { type, targetId }, result: { ok: false, code: index === blocked ? code : "TEACHING_BATCH_NOT_DISPATCHED" },
-            })) } };
-          }
-        }
-      }
-      const result = await browserSession.run(() => runOrdinary(current, observation, params.actions, params.navigation));
-      try {
-        return { ...result, ...await observe() };
-      } catch {
-        if (result.navigation && teaching) {
-          const binding = await readBinding(current);
-          return { ...result, binding, runtimeIdentity: hostRuntimeIdentity, projection: { status: "failed" } };
-        }
-        return { execution: { ...result.execution, uncertain: true, code: "BROWSER_ACTION_OBSERVATION_UNAVAILABLE" } };
-      }
+      throw new Error("Unsupported Chrome host operation.");
     },
   };
 }

@@ -5,11 +5,30 @@ const axRoles = new Set([
   "option", "radio", "searchbox", "slider", "spinbutton", "switch", "tab", "textbox",
 ]);
 
+export const TARGET_RESOLUTION_LIMIT = 8;
+
+export function scopedTargetResolution(inspection, { framePath, shadowHosts }) {
+  if (!Number.isSafeInteger(inspection?.selectorMatchCount) || inspection.selectorMatchCount < 2 ||
+      !Array.isArray(inspection.elements)) return;
+  return {
+    selectorMatchCount: inspection.selectorMatchCount,
+    truncated: inspection.truncated === true,
+    candidates: inspection.elements.filter(element => typeof element.selector === "string" && !element.disabled)
+      .slice(0, TARGET_RESOLUTION_LIMIT)
+      .map(({ selector, selectorKind, tag, role, name, context, inViewport }) => ({
+        selector, selectorKind, tag, role, name, context, inViewport, framePath, shadowHosts,
+      })),
+  };
+}
+
 export function inspectionError(code, message) {
   return Object.assign(new Error(message), { code });
 }
 
 export function inspectionRequest(params) {
+  if (!params || typeof params !== "object" || Array.isArray(params)) {
+    throw inspectionError("BROWSER_INSPECTION_INVALID_REQUEST", "Supply a bounded inspection request.");
+  }
   const { query, selector, accessibility = false, limit = defaultLimit, framePath, shadowHosts, includeScopes } = params;
   const css = value => typeof value === "string" && value.trim() && value.length <= 1_000 && !/[\u0000-\u001f\u007f]/u.test(value);
   const validHosts = value => value === undefined || Array.isArray(value) && value.length <= 8 && value.every(css);
@@ -25,6 +44,9 @@ export function inspectionRequest(params) {
   }
   if (typeof accessibility !== "boolean" || includeScopes !== undefined && typeof includeScopes !== "boolean") {
     invalid("INVALID_OPTIONS", "Set accessibility and includeScopes to true or false.");
+  }
+  if (accessibility && (selector !== undefined || includeScopes || shadowHosts?.length)) {
+    invalid("MIXED_OPTIONS", "Use an accessibility text query or a DOM selector and scope.");
   }
   if (!validHosts(shadowHosts)) invalid("INVALID_SHADOW_HOSTS", "Use up to eight CSS selectors in shadowHosts.");
   if (framePath !== undefined && (!Array.isArray(framePath) || framePath.length > 8 || framePath.some(frame =>
@@ -55,7 +77,7 @@ export function accessibleControls(nodes, query, limit) {
 }
 
 // Evaluated in an isolated Chrome world. The caller supplies data only.
-export function inspectVisibleDocument({ query, selector, limit, controls, shadowHosts = [], includeScopes }) {
+export function inspectVisibleDocument({ query, selector, limit, shadowHosts = [], includeScopes }) {
   const clean = value => typeof value === "string" ? value.slice(0, 400).replace(/\s+/gu, " ").trim().slice(0, 160) : "";
   const candidateSelector = ["dialog", "button", "a[href]", "input", "textarea", "select", "summary", "[role]",
     "[contenteditable]", "[aria-label]", "[aria-labelledby]", "h1", "h2", "h3"].join(",");
@@ -194,32 +216,14 @@ export function inspectVisibleDocument({ query, selector, limit, controls, shado
     const key = controlKey(item);
     controlCounts.set(key, (controlCounts.get(key) || 0) + 1);
   }
-  const knownTargets = new Map();
-  if (controls?.length && selected.length) {
-    const selectedElements = selected.map(item => item.element);
-    for (const { id, selector: controlSelector } of controls) {
-      try {
-        // Only query the document when the selector can identify an inspected element.
-        const element = selectedElements.find(item => item.matches(controlSelector));
-        if (element && unique(controlSelector, element)) {
-          const ids = knownTargets.get(element) || [];
-          ids.push(id);
-          knownTargets.set(element, ids);
-        }
-      } catch {
-        // An invalid or stale extraction selector cannot identify an action target.
-      }
-    }
-  }
   const elements = selected.map(({ element, item }) => {
-    const ids = knownTargets.get(element);
     const repeated = (selector && candidates.length > 1) || controlCounts.get(controlKey(item)) > 1;
     const scopes = repeated ? ancestorScopes(element) : undefined;
     const context = scopes?.slice(0, 2).map(({ node, scope, tag, role, name }) => ({
       tag, ...(role && { role }), ...(name && { name }), ...(unique(scope, node) && { selector: scope }),
     }));
     return { ...item, ...selectorFor(element, item.attributes, selector, scopes),
-      ...(context?.length && { context }), ...(!item.disabled && ids?.length === 1 && { targetId: ids[0] }) };
+      ...(context?.length && { context }) };
   });
   const inspection = {
     elements, examined: bound, truncated: candidates.length > bound || matched.length > limit,

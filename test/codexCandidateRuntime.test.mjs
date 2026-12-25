@@ -7,7 +7,7 @@ import { JSDOM } from "jsdom";
 import { parse } from "acorn";
 import { assertScopedAdapterSource } from "../apps/extension-host/src/background/runtime/codexArtifactPolicy.js";
 import {
-  chromeRuntimeIdentity as runtimeIdentity, createCodexPageRuntime, resolveAndMountAdapters,
+  chromeRuntimeIdentity as runtimeIdentity, createCodexPageRuntime,
 } from "../apps/extension-host/src/background/runtime/codexPageRuntime.js";
 import { reviewedToolSha256 } from "@webgpt-mundhada/page-runtime/browser-session";
 
@@ -18,55 +18,6 @@ async function reviewedCandidate(candidate, reviewedTool) {
   return { ...runtimeIdentity, ...candidate, sha256, reviewedTool,
     reviewedToolSha256: await reviewedToolSha256(sha256, reviewedTool) };
 }
-
-test("the startup registry validates every exact candidate before mounting", async t => {
-  const registryUrl = "http://127.0.0.1:3000/adapter-registry/resolve";
-  const document = { tabId: 1, documentId: "doc_1", url: "https://workspace.example.test/catalog" };
-  const binding = { ...document, frameId: "frame_1", origin: "https://workspace.example.test" };
-  const adapterId = "workspace.catalog";
-  const requiredCapability = "workspace.catalog.read";
-  const requiredToolName = "read_catalog";
-  const source = `(() => {
-    window.WebGPTContentAdapters.register({ id: "${adapterId}", match() {}, enhanceState() {}, provideTools() {},
-      provides: { "${requiredCapability}": "${requiredToolName}" } });
-    window.WebGPTConnectorTools.register("${requiredToolName}", () => ({ ok: true }));
-  })();`;
-  const checks = [{ kind: "visible", fieldKey: "catalog", selector: "main" }];
-  const candidate = await reviewedCandidate({
-    source, adapterId, requiredCapability, requiredToolName, allowedTools: [requiredToolName], allowedEffects: ["read"],
-    origin: new URL(binding.url).origin, pathPrefix: "/catalog",
-    draftId: "draft_3468b058-64d6-4c58-9cba-1828e236c74f",
-  }, { name: requiredToolName, description: "Read a catalog", effect: "read", inputSchema: { type: "object" }, checks });
-  const mounted = [];
-  let adapters;
-  t.mock.method(globalThis, "fetch", async (url, init) => {
-    assert.equal(url.href, registryUrl);
-    assert.equal(init.method, "POST");
-    assert.equal(init.redirect, "error");
-    assert.equal(init.cache, "no-store");
-    assert.equal(init.headers.authorization, "Bearer scoped-test-token");
-    assert.deepEqual(JSON.parse(init.body), { host: "chrome", browserContext: { ...document, runtimeIdentity } });
-    return { ok: true, json: async () => ({ ok: true, adapters }) };
-  });
-  const resolve = mount => resolveAndMountAdapters({
-    registryUrl, credential: "scoped-test-token", hostKind: "chrome", binding, runtimeIdentity,
-    mount: mount || (async approved => {
-      mounted.push(approved);
-      return { mounted: true, adapterSha256: approved.sha256 };
-    }),
-  });
-  adapters = [candidate, { ...candidate, source: source + "\n" }];
-  await assert.rejects(resolve, { code: "ADAPTER_SHA_MISMATCH" });
-  const { reviewedTool, ...legacy } = candidate;
-  adapters = [legacy];
-  await assert.rejects(resolve, { code: "ADAPTER_REVIEW_REQUIRED" });
-  assert.deepEqual(mounted, []);
-
-  adapters = [candidate];
-  await assert.rejects(() => resolve(() => ({ mounted: true, adapterSha256: "a".repeat(64) })), /confirm the approved adapter mount/u);
-  assert.deepEqual(await resolve(), [candidate]);
-  assert.deepEqual(mounted, [candidate]);
-});
 
 test("reviewed code can pass scoped input to host primitives without accessing arbitrary browser APIs", () => {
   const wrap = code => `(function() { ${code} })();`;
@@ -242,7 +193,7 @@ test("the Chrome host rejects legacy candidates before any injection", async () 
   assert.deepEqual((await runtime.handle("list_site_tools")).mountedTools, []);
 });
 
-test("the Chrome host verifies and reuses a named tool even when page extraction fails", async t => {
+test("the Chrome host verifies and reuses a named tool without invoking extraction", async t => {
   const origin = "https://workspace.example.test";
   const url = origin + "/editor";
   const adapterId = "workspace.drafts";
@@ -289,7 +240,6 @@ test("the Chrome host verifies and reuses a named tool even when page extraction
   const documents = new Map();
   const documentIds = new Map();
   const worlds = new Map();
-  const postObservationFailures = new Map();
   const postWitnessFailures = new Set();
   const settledActions = new Set();
   const writeCounts = new Map();
@@ -347,12 +297,7 @@ test("the Chrome host verifies and reuses a named tool even when page extraction
     if (settledActions.has(tabId) && expression.includes("function readScopedCheck") && postWitnessFailures.delete(tabId)) {
       throw new Error("Synthetic failure reading the exact verification targets after the write.");
     }
-    const remainingFailures = postObservationFailures.get(tabId);
-    if (remainingFailures && expression.includes("state.connectorTools =") &&
-        documents.get(tabId).document.querySelector("#editor").shadowRoot.querySelector("#heading").value) {
-      postObservationFailures.set(tabId, remainingFailures - 1);
-      throw new Error("Synthetic failure refreshing page state after a write.");
-    }
+    assert.doesNotMatch(expression, /WebGPTExtractState\(/u);
     const value = await runInContext(expression, world.realm);
     if (write) settledActions.add(tabId);
     return { result: { value: value === undefined ? undefined : JSON.parse(JSON.stringify(value)) } };
@@ -394,10 +339,31 @@ test("the Chrome host verifies and reuses a named tool even when page extraction
   assert.equal(value(1), "Existing draft");
   heading.value = "";
 
-  postObservationFailures.set(1, 1);
+  // Exercise the explicit preview transport with a field allowed to replace a previous value.
+  const queryCandidate = await reviewedCandidate({ ...candidate, draftId: "draft_3468b058-64d6-4c58-9cba-1828e236c75f" }, {
+    ...candidate.reviewedTool, checks: candidate.reviewedTool.checks.filter(check => check.kind !== "empty"),
+  });
+  const queryAcceptance = { ...acceptance, checks: acceptance.checks.filter(check => check.kind !== "empty") };
+  const verifyQuery = operationId => runtime.handle("verify_candidate", {
+    scope, candidate: queryCandidate, acceptance: queryAcceptance, operationId,
+  });
+  heading.value = draft;
+  const alreadyEntered = await verifyQuery("query-already-entered");
+  assert.equal(alreadyEntered.verification.code, "WRITE_TARGET_UNAVAILABLE");
+  assert.deepEqual(alreadyEntered.verification.failedCheck, { kind: "committed", fieldKey: "heading", issue: "already_matches" });
+  assert.equal(value(1), draft);
+  heading.value = "";
+
+  heading.id = "other";
+  const missing = await verifyQuery("query-missing");
+  assert.equal(missing.verification.code, "WRITE_TARGET_UNAVAILABLE");
+  assert.deepEqual(missing.verification.failedCheck, { kind: "committed", fieldKey: "heading", issue: "missing" });
+  heading.id = "heading";
+  assert.equal(writeCounts.get(1), 0);
+
   const preview = await runtime.handle("verify_candidate", { scope, candidate, acceptance, operationId: "preview" });
   assert.equal(preview.verification.passed, true, JSON.stringify(preview.verification));
-  assert.equal(preview.postObservationUnavailable, true);
+  assert.equal(preview.observation, undefined);
   assert.equal(preview.binding.documentId, "document-1");
   assert.equal(writeCounts.get(1), 1);
   assert.equal(value(1), draft);
@@ -405,10 +371,11 @@ test("the Chrome host verifies and reuses a named tool even when page extraction
   await runtime.handle("open_verification", { url, scope });
   assert.equal((await runtime.handle("inspect_verification", { candidate, acceptance })).ready, true);
   const fresh = await runtime.handle("load_adapter", { candidate, acceptance, verification: true });
-  const action = { type: requiredToolName, ...acceptance.input };
+  const reviewedArtifact = { draftId: candidate.draftId, sha256: candidate.sha256, reviewedToolSha256: candidate.reviewedToolSha256 };
   assert.equal(fresh.mountedTools[0].reviewedToolSha256, candidate.reviewedToolSha256);
   assert.equal(fresh.binding.observationId, undefined);
-  const applied = await runtime.handle("run_actions", { actions: [action], operationId: "fresh" });
+  const applied = await runtime.handle("run_reviewed_tool", { name: requiredToolName, input: acceptance.input,
+    binding: fresh.binding, reviewedArtifact, operationId: "fresh" });
   assert.equal(applied.execution.ok, true, JSON.stringify(applied.execution));
   const verified = await runtime.handle("verify_workflow", { candidate, acceptance });
   assert.equal(verified.verification.passed, true);
@@ -423,13 +390,15 @@ test("the Chrome host verifies and reuses a named tool even when page extraction
   assert.deepEqual(await reused.handle("load_adapter", { candidate, mountOnly: true }), {
     mounted: true, adapterSha256: candidate.sha256,
   });
-  const replay = await reused.handle("run_actions", { operationId: "new-heading",
-    actions: [{ type: requiredToolName, heading: "A different draft" }] });
+  const binding = { tabId: 3, documentId: "document-3", url };
+  const replay = await reused.handle("run_reviewed_tool", { name: requiredToolName, binding, reviewedArtifact,
+    operationId: "new-heading", input: { heading: "A different draft" } });
   assert.equal(replay.execution.ok, true, JSON.stringify(replay.execution));
   assert.equal(replay.execution.adapterSha256, candidate.sha256);
   assert.equal(value(3), "A different draft");
   documentIds.set(3, "replacement-document");
-  await assert.rejects(reused.handle("run_actions", { operationId: "stale-heading", actions: [action] }),
+  await assert.rejects(reused.handle("run_reviewed_tool", { name: requiredToolName, binding,
+    operationId: "stale-heading", input: acceptance.input, reviewedArtifact }),
     /tab navigated to a new document/u);
   assert.equal(writeCounts.get(3), 1);
 

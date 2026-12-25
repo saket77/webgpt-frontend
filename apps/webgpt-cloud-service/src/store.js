@@ -746,6 +746,7 @@ export class CloudRunStore {
         FROM routines
         WHERE archived_at IS NULL
           AND enabled = 1
+          AND json_extract(workflow_json, '$.type') = 'cloud_run'
           AND next_run_at IS NOT NULL
           AND next_run_at <= ?
         ORDER BY next_run_at ASC, id ASC
@@ -937,16 +938,10 @@ export class CloudRunStore {
 
     const triggerId = createRoutineTriggerId();
     const workflow = routine.workflow || {};
-    const runRequest = {
-      ...workflow,
-      url: workflow.url,
-      goal: workflow.goal,
-      mode: workflow.mode,
-      execution: workflow.execution,
-      timeoutMs: workflow.timeoutMs,
-      autoConfirm: workflow.autoConfirm,
-    };
-    const cloudRun = this.createRun(runRequest, {
+    if (workflow.type !== "cloud_run" || workflow.templateId) {
+      throw Object.assign(new Error("Replace the retired workflow with a cloud_run before triggering it."), { statusCode: 409 });
+    }
+    const cloudRun = this.createRun(workflow, {
       createdAt,
       sourceType: "routine",
       sourceId: triggerId,

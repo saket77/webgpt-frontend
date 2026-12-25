@@ -24,7 +24,6 @@
   } = ns.scrollResolver;
   const { clickElement, fillElement, pressKeyOnElement } = ns.primitives;
   const {
-    buildReplayTarget,
     buildResolvedControlTrace,
     buildScrollTrace,
     buildExtractTrace,
@@ -127,7 +126,6 @@
         let scrollableContainer = null;
         let control = null;
         let source = "";
-        let replayTarget = null;
 
         if (action.targetId && String(action.targetId).startsWith("sc_")) {
           scrollableContainer = getScrollableContainerById(
@@ -145,10 +143,6 @@
           targetEl = resolved.el;
           detail = `Scrolled ${action.targetId}`;
           source = "explicit-scrollable-container";
-          replayTarget = buildReplayTarget(
-            "scrollable-container",
-            scrollableContainer,
-          );
         } else if (action.targetId) {
           control = getControlById(state, action.targetId);
           if (!control) {
@@ -168,7 +162,6 @@
 
           detail = `Scrolled container for ${action.targetId}`;
           source = "control-scroll-ancestor";
-          replayTarget = buildReplayTarget("control", control);
         } else {
           targetEl = findBestScrollContainer(state, action);
 
@@ -203,7 +196,6 @@
             resolved,
             targetEl,
             source,
-            replayTarget,
           }),
         };
       }
@@ -237,12 +229,10 @@
 
         let target = document.activeElement;
         let resolved = null;
-        let replayTarget = null;
 
         if (control) {
           resolved = resolveElement(control, "press");
           target = resolved.el;
-          replayTarget = buildReplayTarget("control", control);
         }
 
         if (!target || !(target instanceof Element)) {
@@ -269,7 +259,6 @@
                 action,
                 control,
                 resolved,
-                replayTarget,
               )
             : {
                 actionType: "press",
@@ -277,7 +266,6 @@
                 strategyUsed: "active-element",
                 strategiesTried: ["active-element"],
                 controlSnapshot: null,
-                replayTarget: null,
               },
         };
       }
@@ -291,7 +279,6 @@
         assertGenericActionDoesNotSubmit(state, action, control);
 
         const resolved = resolveElement(control, "click");
-        const replayTarget = buildReplayTarget("control", control);
 
         await clickElement(resolved.el);
 
@@ -303,7 +290,6 @@
             action,
             control,
             resolved,
-            replayTarget,
           ),
         };
       }
@@ -316,7 +302,6 @@
 
         const resolved = resolveElement(control, "fill");
         const value = action.value ?? "";
-        const replayTarget = buildReplayTarget("control", control);
 
         await fillElement(resolved.el, value);
 
@@ -328,7 +313,6 @@
             action,
             control,
             resolved,
-            replayTarget,
           ),
         };
       }

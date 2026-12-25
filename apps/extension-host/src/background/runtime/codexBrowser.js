@@ -1,23 +1,21 @@
-import { DEFAULT_API_BASE_URL } from "../config.js";
 import { addEvent } from "../events.js";
 import { getEmptySession, getSession, replaceSession, saveSession } from "../state/sessionStore.js";
-import { hostedRegistryNamespace } from "../settings/hostedRegistryConfig.js";
-import { resolveBackendBaseUrl } from "../settings/backendConfig.js";
-import { chromeRuntimeIdentity as runtimeIdentity, createCodexPageRuntime, preloadCodexRuntime, resolveAndMountAdapters } from "./codexPageRuntime.js";
+import { createCodexPageRuntime } from "./codexPageRuntime.js";
+import { chromeRuntimeIdentity as runtimeIdentity } from "./codexRuntimeIdentity.js";
 import { createWorkflowFrameDriver } from "./codexWorkflowFrameDriver.js";
 
 const runsByTab = new Map();
 const verificationRunsByTab = new Map();
 const connectionTimeoutMs = 10_000;
 const navigationTimeoutMs = 8_000;
+const navigationQuietMs = 160;
+const reviewedSameDocumentQuietMs = 1_500;
 const interruptTimeoutMs = 30_000;
 const activityLimit = 100;
-const activitySources = new Set(["codex", "chrome", "projection", "pomerado", "verification"]);
+const activitySources = new Set(["codex", "chrome", "pomerado", "verification"]);
 const activityPhases = new Set(["started", "completed", "failed", "notice"]);
 const profileKey = "webgpt_codex_profile";
-const hostedProfileKey = "webgpt_hosted_codex_profile";
-const registryNamespacePattern = /^[a-f0-9]{64}$/u;
-const profilePromises = new Map();
+let profilePromise;
 const utilityWorldPrefix = "__playwright_utility_world_";
 const allowedMethods = new Set([
   "Accessibility.getFullAXTree",
@@ -28,6 +26,7 @@ const allowedMethods = new Set([
   "DOM.scrollIntoViewIfNeeded",
   "Input.dispatchKeyEvent",
   "Input.dispatchMouseEvent",
+  "Input.insertText",
   "Log.enable",
   "Network.enable",
   "Page.addScriptToEvaluateOnNewDocument",
@@ -55,10 +54,16 @@ const readOnlyCdpMethods = new Set([
   "Page.getLayoutMetrics",
 ]);
 const readOnlyHostMethods = new Set([
-  "observe", "inspect_document", "inspect_browser_effect", "capture_screenshot", "recover_verification", "inspect_verification", "verify_workflow",
+  "read_binding", "inspect_document", "inspect_browser_effect", "capture_screenshot", "recover_verification", "inspect_verification", "verify_workflow",
   "list_site_tools", "settle_adapter_verification",
 ]);
-const writePauseError = "The tab is connected in read-only mode while WebGPT checks the previous action.";
+const pageMethods = new Set([
+  "inspect_document", "inspect_browser_effect", "capture_screenshot", "interact_browser",
+  "list_site_tools", "load_adapter", "unload_adapter", "run_reviewed_tool", "check_candidate_source",
+  "verify_candidate", "open_verification", "inspect_verification", "verify_workflow",
+  "recover_verification", "settle_adapter_verification",
+]);
+const writePauseError = "The tab is connected in read-only mode while Patchwork checks the previous action.";
 const interruptingError = "Codex is stopping the current turn.";
 const previewErrorCodes = new Set([
   "ADAPTER_PREVIEW_TARGET_MISMATCH", "ADAPTER_PREVIEW_SCOPE_MISMATCH", "ADAPTER_PREVIEW_OBSERVATION_STALE",
@@ -74,7 +79,6 @@ const allowedEvents = new Set([
 export function codexBrowserSocketUrl(baseUrl) {
   const url = URL.parse(baseUrl);
   if (!url) return null;
-  if (isHostedCodexBackend(url)) return `wss://${url.host}/codex-browser`;
   const port = Number(url.port || 80);
   if (
     url.protocol !== "http:" ||
@@ -86,10 +90,6 @@ export function codexBrowserSocketUrl(baseUrl) {
   }
 
   return `ws://127.0.0.1:${port + 1}/codex-browser`;
-}
-
-export function isHostedCodexBackend(baseUrl) {
-  return URL.parse(baseUrl)?.href === `${DEFAULT_API_BASE_URL}/`;
 }
 
 function publish(run, kind, message, detail = {}, options) {
@@ -112,7 +112,7 @@ function send(run, message) {
 
 function queueUpdate(run, update) {
   const next = run.updates.then(update);
-  run.updates = next.catch(error => console.warn("[WebGPT][codex]", error));
+  run.updates = next.catch(error => console.warn("[Patchwork][codex]", error));
   return next;
 }
 
@@ -136,8 +136,6 @@ function finish(run, status, message, { timeline, reason, detachedTabId, errorCo
   run.pageRuntime?.close();
   clearTimeout(run.connectionTimer);
   clearTimeout(run.turnInterrupt?.timer);
-  run.preparingAdapters?.abort();
-  run.preparingAdapters = undefined;
 
   const uncertain = run.pendingEffects > 0 ||
     (status !== "completed" && (run.uncertain || run.dispatchedInput || run.writePaused));
@@ -204,7 +202,7 @@ function loseBinding(run, reason, detachedTabId) {
     return;
   }
   run.bindingLost = true;
-  run.pageRuntime.invalidate({ type: "disconnect" });
+  run.pageRuntime?.invalidate({ type: "disconnect" });
   const attachPromise = run.attachPromise;
   run.attachPromise = undefined;
   run.releasingBinding = detachedTabId === run.tabId || !attachPromise ? Promise.resolve() :
@@ -288,16 +286,16 @@ async function performNavigation(run, target, scope, execute, { reviewed = false
   const from = scope?.from;
   const exploration = scope?.mode === "exploration";
   const approvedScope = exploration
-    ? !reviewed && target === run && scope.transitions === undefined
+    ? !reviewed && target === run && scope.transitions === undefined &&
+      typeof from?.operationId === "string" && from.operationId.length > 0 && from.operationId.length <= 160
     : scope?.mode === undefined && Array.isArray(scope?.transitions) &&
       scope.transitions.length > 0 && scope.transitions.length <= 20;
   if (run.finished || run.navigationLease || (target !== run && target !== run.verification) ||
       scope?.origin !== target.origin || from?.documentId !== before.documentId ||
-      from?.url !== before.url || (reviewed ? from.tabId !== target.tabId :
-        typeof from.observationId !== "string" || !from.observationId) || !approvedScope) {
+      from?.url !== before.url || from.tabId !== target.tabId || !approvedScope) {
     throw new Error("The navigation request does not match the approved browser document.");
   }
-  const lease = { target, scope, began: false, lastEvent: 0 };
+  const lease = { target, scope, began: false, lastEvent: 0, observedLanding: undefined, observedAt: 0 };
   run.navigationLease = lease;
   const deadline = Date.now() + navigationTimeoutMs;
   try {
@@ -317,8 +315,22 @@ async function performNavigation(run, target, scope, execute, { reviewed = false
       if (moved) {
         if (!navigationDestination(scope, frame.url)) throw navigationUncertain();
         const documentChanged = frame.documentId !== before.documentId;
-        const settled = Date.now() - lease.lastEvent >= 160 &&
+        const now = Date.now();
+        if (lease.observedLanding?.documentId !== frame.documentId || lease.observedLanding?.url !== frame.url) {
+          lease.observedLanding = { documentId: frame.documentId, url: frame.url };
+          lease.observedAt = now;
+        }
+        // A same-document app route can update its URL again after the first history event.
+        // Keep the approved lease until both observations agree on the settled landing.
+        const quietMs = reviewed && !documentChanged ? reviewedSameDocumentQuietMs : navigationQuietMs;
+        let settled = now - Math.max(lease.lastEvent, lease.observedAt) >= quietMs &&
           (!documentChanged || (await chrome.tabs.get(target.tabId)).status === "complete");
+        if (settled && reviewed && !documentChanged) {
+          const { frameTree } = await chrome.debugger.sendCommand({ tabId: target.tabId }, "Page.getFrameTree")
+            .catch(() => ({}));
+          const root = frameTree?.frame;
+          settled = root?.id === target.frameId && frame.url === root.url + (root.urlFragment || "");
+        }
         if (settled) {
           if (result?.ok === false || result?.uncertain === true) {
             if (!exploration) throw navigationUncertain();
@@ -328,7 +340,7 @@ async function performNavigation(run, target, scope, execute, { reviewed = false
           if (documentChanged) {
             // The existing debugger attachment follows top-level documents. Reset the
             // CDP domains so a new Playwright connection receives the new contexts.
-            if (target === run && !run.hosted) {
+            if (target === run) {
               const debuggee = { tabId: run.tabId };
               await Promise.all(["Runtime", "Page", "Network", "Log"].map(domain =>
                 chrome.debugger.sendCommand(debuggee, `${domain}.disable`).catch(() => {})));
@@ -351,6 +363,8 @@ async function performNavigation(run, target, scope, execute, { reviewed = false
               ...(debuggerPage && { target: debuggerPage.target }) };
           }
         }
+      } else {
+        lease.observedLanding = undefined;
       }
       const rejectedBeforeNavigation = !moved && !lease.began && result?.ok === false &&
         (!exploration || result.uncertain !== true);
@@ -374,6 +388,11 @@ function scopedParams(run, method, params) {
   if (params == null) params = {};
   if (typeof params !== "object" || Array.isArray(params)) {
     throw new Error("Invalid browser command parameters.");
+  }
+
+  if (method === "Input.insertText" && (Object.keys(params).length !== 1 ||
+      typeof params.text !== "string" || !params.text.length || params.text.length > 12_000)) {
+    throw new Error("Browser text insertion needs a bounded text value.");
   }
 
   if (params.frameId !== undefined && params.frameId !== run.frameId) {
@@ -411,7 +430,7 @@ async function executeBrowserCommand(run, { id, method, params }) {
     send(run, { type: "cdp_result", id, error: interruptingError, dispatched: false });
     return;
   }
-  if (run.hosted || run.hostBusy || run.bindingLost || run.verification) {
+  if (run.hostBusy || run.bindingLost || run.verification) {
     send(run, { type: "cdp_result", id, error: "This browser operation requires the WebGPT host.", dispatched: false });
     return;
   }
@@ -430,14 +449,14 @@ async function executeBrowserCommand(run, { id, method, params }) {
   try {
     if (run.turnInterrupt) throw new Error(interruptingError);
     if (run.hostBusy) throw new Error("A WebGPT host operation is already running.");
-    if ((run.writePaused || run.pageRuntime.hasUncertainWrite()) && !readOnlyCdpMethods.has(method)) throw new Error(writePauseError);
+    if ((run.writePaused || run.pageRuntime?.hasUncertainWrite()) && !readOnlyCdpMethods.has(method)) throw new Error(writePauseError);
     const commandParams = scopedParams(run, method, params);
     const isInput = method.startsWith("Input.");
     const mayMutate = isInput || method === "Runtime.evaluate" ||
       method === "Runtime.callFunctionOn";
     if (mayMutate) {
       run.pendingEffects += 1;
-      run.pageRuntime.invalidate();
+      run.pageRuntime?.invalidate();
     }
     let result;
     try {
@@ -471,12 +490,17 @@ async function executeBrowserCommand(run, { id, method, params }) {
 
 async function executeHostCommand(run, { id, method, params }) {
   if (!Number.isSafeInteger(id) || typeof method !== "string" || run.finished) return;
+  const inspecting = method === "inspect_document";
   if (run.turnInterrupt) {
-    send(run, { type: "host_result", id, error: interruptingError });
+    send(run, { type: "host_result", id, error: interruptingError,
+      ...(inspecting && { errorCode: "BROWSER_INSPECTION_INTERRUPTED" }) });
     return;
   }
   if (run.bindingLost || run.hostBusy || run.pendingEffects > 0) {
-    send(run, { type: "host_result", id, error: "Another browser operation is running." });
+    const errorCode = run.bindingLost ? "BROWSER_INSPECTION_DOCUMENT_STALE" : "BROWSER_INSPECTION_BUSY";
+    send(run, { type: "host_result", id, error: run.bindingLost && inspecting
+      ? "The selected browser document changed before inspection." : "Another browser operation is running.",
+      ...(inspecting && { errorCode }) });
     return;
   }
   if (run.writePaused && !readOnlyHostMethods.has(method)) {
@@ -488,10 +512,31 @@ async function executeHostCommand(run, { id, method, params }) {
     return;
   }
   run.hostBusy = true;
-  const mayMutate = method === "run_actions" || method === "interact_browser" || method === "verify_candidate";
+  const mayMutate = method === "run_reviewed_tool" || method === "interact_browser" || method === "verify_candidate";
   if (mayMutate) run.pendingEffects += 1;
   try {
-    const result = method === "reset_browser_js" ? await resetBrowserJs(run) : await run.pageRuntime.handle(method, params);
+    let result;
+    if (method === "reset_browser_js") {
+      result = await resetBrowserJs(run);
+    } else if (method === "read_binding") {
+      const { documentId, url } = await requireDocument(run);
+      result = { binding: { tabId: run.tabId, documentId, url }, runtimeIdentity };
+    } else if (method === "capture_screenshot" && !run.pageRuntime) {
+      const { tabId } = run;
+      const before = await requireDocument(run);
+      const { data } = await chrome.debugger.sendCommand({ tabId }, "Page.captureScreenshot", {
+        format: "jpeg", quality: 55, fromSurface: true, captureBeyondViewport: false,
+      });
+      if (typeof data !== "string" || data.length > 1024 * 1024) throw new Error("The screenshot is unavailable.");
+      const { documentId, url } = await requireDocument(run);
+      if (before.documentId !== documentId || before.url !== url) throw new Error("The selected browser document changed.");
+      result = { mimeType: "image/jpeg", data, binding: { tabId, documentId, url } };
+    } else {
+      if (!pageMethods.has(method)) throw new Error("Unsupported Chrome host operation.");
+      const pageRuntime = requirePageRuntime(run);
+      if (run.turnInterrupt || run.finished || run.bindingLost) throw new Error(interruptingError);
+      result = await pageRuntime.handle(method, params);
+    }
     if (["verify_candidate", "recover_verification"].includes(method) && result?.verification?.passed === true) run.pendingProof = true;
     if (method === "settle_adapter_verification" && result?.settled === true) {
       run.pendingProof = false;
@@ -502,9 +547,14 @@ async function executeHostCommand(run, { id, method, params }) {
     if (!run.finished) send(run, { type: "host_result", id, result, ...(uncertain && { uncertain: true }) });
   } catch (error) {
     if (error.uncertain === true) run.uncertain = true;
-    if (!run.finished) send(run, { type: "host_result", id, error: error.message,
-      ...((method === "verify_candidate" && previewErrorCodes.has(error.code) ||
-        method === "inspect_document" && error.code?.startsWith("BROWSER_INSPECTION_")) && { errorCode: error.code }),
+    let { code: errorCode, message } = error;
+    if (inspecting && (typeof errorCode !== "string" || !errorCode.startsWith("BROWSER_INSPECTION_"))) {
+      errorCode = run.turnInterrupt ? "BROWSER_INSPECTION_INTERRUPTED" : run.bindingLost
+        ? "BROWSER_INSPECTION_DOCUMENT_STALE" : "BROWSER_INSPECTION_HOST_UNAVAILABLE";
+      message = "Chrome could not initialize the selected inspection.";
+    }
+    if (!run.finished) send(run, { type: "host_result", id, error: message,
+      ...((inspecting || method === "verify_candidate" && previewErrorCodes.has(errorCode)) && { errorCode }),
       ...(error.uncertain === true && { uncertain: true }) });
   } finally {
     if (mayMutate) run.pendingEffects -= 1;
@@ -786,7 +836,7 @@ function resetExecutionContexts(run) {
 }
 
 async function resetBrowserJs(run) {
-  if (run.hosted || run.verification || run.dispatchedInput || run.uncertain) {
+  if (run.verification || run.dispatchedInput || run.uncertain) {
     throw new Error("WebGPT cannot reconnect browser JavaScript on the current binding.");
   }
   const frame = await requireDocument(run);
@@ -802,7 +852,7 @@ async function resetBrowserJs(run) {
   return { binding: { tabId: run.tabId, documentId: frame.documentId, url: target.url }, target };
 }
 
-async function attachPage(run, frame, goal) {
+async function attachPage(run, frame) {
   if (run.finished) return;
   run.attachPromise = chrome.debugger.attach({ tabId: run.tabId }, "1.3");
   await run.attachPromise;
@@ -811,69 +861,41 @@ async function attachPage(run, frame, goal) {
   run.frameId = page.frameId;
   run.currentUrl = frame.url;
   resetExecutionContexts(run);
-  const navigate = (target, scope, execute, options) => performNavigation(run, target, scope, execute, options);
-  run.pageRuntime?.close();
-  run.pageRuntime = createCodexPageRuntime({
-    goal,
-    primary: run,
-    requireDocument,
-    openVerification: (url, scope) => openVerification(run, url, scope),
-    performNavigation: navigate,
-    frameInspectionDriver: createWorkflowFrameDriver({
-      requireDocument,
-      sendCommand: (target, method, params) => chrome.debugger.sendCommand({ tabId: target.tabId }, method, params),
-    }),
-    isStopped: () => run.finished,
-  });
   return page.target;
 }
 
-async function requireStartupDocument(run, url) {
-  if ((await requireDocument(run)).url !== url) throw new Error("The selected page changed before Codex could start.");
-}
-
-async function prepareAdapters(run, url, baseUrl, grant) {
-  const backendUrl = new URL(baseUrl);
-  const registryUrl = URL.parse(grant?.registryUrl, backendUrl);
-  if (!registryUrl || registryUrl.origin !== backendUrl.origin || registryUrl.pathname !== "/adapter-registry/resolve" ||
-      registryUrl.username || registryUrl.password || registryUrl.search || registryUrl.hash) {
-    throw new Error("The backend returned an invalid adapter registry URL.");
-  }
-
-  const signal = AbortSignal.any([run.preparingAdapters.signal, AbortSignal.timeout(connectionTimeoutMs)]);
-  const binding = { tabId: run.tabId, documentId: run.documentId, url };
-  await requireStartupDocument(run, url);
-  const adapters = await resolveAndMountAdapters({
-    registryUrl: registryUrl.href, credential: grant.credential, hostKind: "chrome", binding, runtimeIdentity, signal,
-    async mount(candidate) {
-      await requireStartupDocument(run, url);
-      signal.throwIfAborted();
-      return run.pageRuntime.handle("load_adapter", { candidate, mountOnly: true });
-    },
+function requirePageRuntime(run) {
+  if (run.pageRuntime) return run.pageRuntime;
+  if (run.finished || run.turnInterrupt || run.bindingLost) throw new Error(interruptingError);
+  const sendCommand = (target, method, params) => {
+    if (run.finished || run.turnInterrupt || run.bindingLost) throw new Error(interruptingError);
+    return chrome.debugger.sendCommand({ tabId: target.tabId }, method, params);
+  };
+  run.pageRuntime = createCodexPageRuntime({
+    primary: run,
+    requireDocument,
+    sendCommand,
+    openVerification: (url, scope) => openVerification(run, url, scope),
+    performNavigation: (target, scope, execute, options) => performNavigation(run, target, scope, execute, options),
+    frameInspectionDriver: createWorkflowFrameDriver({ requireDocument, sendCommand }),
+    isStopped: () => Boolean(run.finished || run.turnInterrupt || run.bindingLost),
   });
-  await requireStartupDocument(run, url);
-  signal.throwIfAborted();
-  return adapters.map(({ draftId, sha256, reviewedToolSha256 }) => ({ draftId, sha256,
-    ...(reviewedToolSha256 && { reviewedToolSha256 }),
-  }));
+  return run.pageRuntime;
 }
 
-async function connect(run, frame, baseUrl, { registryGrant, socketCredential }) {
+async function connect(run, frame, { socketCredential }) {
   if (run.finished) return;
-  if (registryGrant !== undefined) run.preparingAdapters = new AbortController();
-  const target = await attachPage(run, frame, run.goal);
-  if (run.finished) return;
-  const preparedAdapters = run.preparingAdapters
-    ? await prepareAdapters(run, frame.url, baseUrl, registryGrant) : undefined;
+  const target = await attachPage(run, frame);
   if (run.finished) return;
   run.socket = new WebSocket(run.socketUrl);
   run.connectionTimer = setTimeout(() => {
     void finish(run, "failed", "The Codex browser service did not respond.");
   }, connectionTimeoutMs);
-  function startConversation() {
+  run.socket.addEventListener("open", () => {
     if (run.finished) return;
-    run.preparingAdapters = undefined;
-    try {
+    void requireDocument(run).then(current => {
+      if (run.finished) return;
+      if (current.url !== target.url) throw new Error("The selected page changed before Codex could start.");
       send(run, {
         type: "start",
         runId: run.runId,
@@ -886,16 +908,8 @@ async function connect(run, frame, baseUrl, { registryGrant, socketCredential })
         runtimeIdentity,
         target,
         ...(socketCredential && { socketCredential }),
-        ...(preparedAdapters !== undefined && { preparedAdapters }),
       });
-    } catch {
-      void finish(run, "failed", "Could not start the Codex browser run.");
-    }
-  }
-  run.socket.addEventListener("open", () => {
-    if (run.finished) return;
-    if (preparedAdapters === undefined) return startConversation();
-    void requireStartupDocument(run, target.url).then(startConversation, error => {
+    }).catch(error => {
       void finish(run, "failed", error.message, { reason: "document_changed" });
     });
   });
@@ -922,7 +936,7 @@ async function rebind(run, { messageId, text }) {
   }
   run.documentId = frame.documentId;
   try {
-    const target = await attachPage(run, frame, text);
+    const target = await attachPage(run, frame);
     if (run.finished || !send(run, {
       type: "rebind", tabId: run.tabId, documentId: run.documentId, origin: run.origin, target,
       userAgent: globalThis.navigator?.userAgent, messageId, text,
@@ -938,50 +952,18 @@ async function rebind(run, { messageId, text }) {
   }
 }
 
-async function profileId(hosted) {
-  if (hosted && registryNamespacePattern.test(hostedRegistryNamespace)) return hostedRegistryNamespace;
-  const key = hosted ? hostedProfileKey : profileKey;
-  if (!profilePromises.has(key)) {
-    profilePromises.set(key, (async () => {
-      const stored = (await chrome.storage.local.get(key))[key];
-      const pattern = hosted ? registryNamespacePattern : /^[a-f0-9-]{36}$/u;
-      if (typeof stored === "string" && pattern.test(stored)) return stored;
-      const id = hosted
-        ? Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, "0")).join("")
-        : crypto.randomUUID();
-      await chrome.storage.local.set({ [key]: id });
-      return id;
-    })().catch(error => {
-      profilePromises.delete(key);
-      throw error;
-    }));
-  }
-  return profilePromises.get(key);
-}
-
-export async function preloadHostedRegistry() {
-  const baseUrl = await resolveBackendBaseUrl();
-  if (!isHostedCodexBackend(baseUrl)) return;
-  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
-  const frame = Number.isSafeInteger(tab?.id)
-    ? await chrome.webNavigation.getFrame({ tabId: tab.id, frameId: 0 }).catch(() => null) : null;
-  const url = URL.parse(frame?.url);
-  let browserContext;
-  if (frame?.documentId && url && ["http:", "https:"].includes(url.protocol) && !url.username && !url.password) {
-    browserContext = { tabId: tab.id, documentId: frame.documentId, url: url.origin + url.pathname,
-      runtimeIdentity };
-  }
-  const response = await fetch(new URL("/adapter-registry/preload", baseUrl).href, {
-    method: "POST", redirect: "error", cache: "no-store", credentials: "omit",
-    signal: AbortSignal.timeout(connectionTimeoutMs), headers: { "content-type": "application/json" },
-    body: JSON.stringify({ host: "chrome", profileId: await profileId(true),
-      ...(browserContext ? { browserContext } : { runtimeIdentity }) }),
+async function profileId() {
+  profilePromise ??= (async () => {
+    const stored = (await chrome.storage.local.get(profileKey))[profileKey];
+    if (typeof stored === "string" && /^[a-f0-9-]{36}$/u.test(stored)) return stored;
+    const id = crypto.randomUUID();
+    await chrome.storage.local.set({ [profileKey]: id });
+    return id;
+  })().catch(error => {
+    profilePromise = undefined;
+    throw error;
   });
-  if (!response.ok) return;
-  const result = await response.json();
-  if (result?.ok === true && Array.isArray(result.adapters) && result.adapters.length) {
-    await preloadCodexRuntime();
-  }
+  return profilePromise;
 }
 
 async function admitRun(baseUrl, frame, run, signal) {
@@ -998,16 +980,14 @@ async function admitRun(baseUrl, frame, run, signal) {
     signal,
   });
   const responseBody = await response.json().catch(() => null);
-  const { registryGrant, socketCredential, canInterruptTurn } = responseBody?.command || {};
+  const { socketCredential, canInterruptTurn } = responseBody?.command || {};
   if (!response.ok || !responseBody?.ok || responseBody.plannerClient !== "codex" ||
       typeof responseBody.runId !== "string" || !responseBody.runId ||
-      responseBody.command?.type !== "attach_chrome" || responseBody.command.path !== "/codex-browser" ||
-      (run.hosted && (typeof socketCredential !== "string" || !registryNamespacePattern.test(socketCredential) ||
-        typeof registryGrant?.credential !== "string" || !registryNamespacePattern.test(registryGrant.credential)))) {
+      responseBody.command?.type !== "attach_chrome" || responseBody.command.path !== "/codex-browser") {
     throw new Error(responseBody?.error || "The backend did not admit the Chrome Codex run.");
   }
-  return { runId: responseBody.runId, registryGrant, canInterruptTurn: canInterruptTurn === true,
-    ...(run.hosted && { socketCredential }) };
+  return { runId: responseBody.runId, canInterruptTurn: canInterruptTurn === true,
+    ...(typeof socketCredential === "string" && { socketCredential }) };
 }
 
 export async function startCodexBrowserRun(tabId, rawGoal, baseUrl) {
@@ -1027,7 +1007,7 @@ export async function startCodexBrowserRun(tabId, rawGoal, baseUrl) {
   if (!tab?.active || !frame?.documentId || !/^https?:\/\//u.test(frame.url)) {
     throw new Error("Select an active HTTP or HTTPS page before starting Codex.");
   }
-  if (runsByTab.has(tabId) || previous.running || previous.replayRunning || previous.awaitingNavigation) {
+  if (runsByTab.has(tabId) || previous.running) {
     throw new Error("A WebGPT run is already using this tab.");
   }
 
@@ -1036,7 +1016,6 @@ export async function startCodexBrowserRun(tabId, rawGoal, baseUrl) {
     windowId: tab.windowId,
     goal,
     socketUrl,
-    hosted: isHostedCodexBackend(baseUrl),
     documentId: frame.documentId,
     origin: new URL(frame.url).origin,
     contextIds: new Set(),
@@ -1051,7 +1030,7 @@ export async function startCodexBrowserRun(tabId, rawGoal, baseUrl) {
 
   let admission;
   try {
-    run.profileId = await profileId(run.hosted);
+    run.profileId = await profileId();
     admission = await admitRun(baseUrl, frame, run, AbortSignal.timeout(connectionTimeoutMs));
     run.runId = admission.runId;
     run.canInterruptTurn = admission.canInterruptTurn;
@@ -1088,7 +1067,7 @@ export async function startCodexBrowserRun(tabId, rawGoal, baseUrl) {
     throw error;
   }
 
-  void connect(run, frame, baseUrl, admission).catch(error => {
+  void connect(run, frame, admission).catch(error => {
     void finish(run, "failed", error.message, { reason: "attach_failed" });
   });
   return result;
@@ -1225,7 +1204,7 @@ export function registerCodexBrowserHandlers() {
       void finish(run, "failed", "The selected page crashed.", { reason: "target_crashed" });
       return;
     }
-    if (run.hosted || run.navigationLease || run.verification) return;
+    if (run.navigationLease || run.verification) return;
     if (!allowedEvents.has(method) || (params?.frameId && params.frameId !== run.frameId)) return;
 
     if (method === "Runtime.executionContextCreated") {
@@ -1269,7 +1248,7 @@ export function registerCodexBrowserHandlers() {
     if (target.currentUrl === event.url || trackedNavigation(run, event)) return;
     target.currentUrl = event.url;
     run.pageRuntime?.invalidate({ type: "history" });
-    if (run.pendingProof || (run.verification && !run.verificationSettled) || run.preparingAdapters) loseBinding(run, "document_changed");
+    if (run.pendingProof || (run.verification && !run.verificationSettled)) loseBinding(run, "document_changed");
   }
   chrome.webNavigation.onHistoryStateUpdated.addListener(sameDocumentNavigation);
   chrome.webNavigation.onReferenceFragmentUpdated.addListener(sameDocumentNavigation);

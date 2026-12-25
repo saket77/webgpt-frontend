@@ -1,174 +1,76 @@
-import {
-  BROWSER_DOM_SURFACE,
-  createControllerCore,
-} from "@webgpt/controller-core";
-import { createWebGptPlannerAdapter } from "@webgpt-mundhada/planner-http-adapter";
-import { createBrowserbaseSession, connectPlaywrightBrowser } from "./browserbaseClient.js";
-import { createBrowserbaseRuntime } from "./browserbaseRuntime.js";
+import { randomUUID } from "node:crypto";
+import { connectPlaywrightBrowser, createBrowserbaseSession } from "./browserbaseClient.js";
 import { createCloudEventSink } from "./eventSink.js";
-import { createCloudHost, CLOUD_TAB_ID } from "./host.js";
-import { createCloudSessionStore } from "./sessionStore.js";
-
-async function loadInitialPage(runtime, url) {
-  await runtime.goto(url);
-  await runtime.ensureContentScriptReady(CLOUD_TAB_ID, {
-    attempts: 10,
-    delayMs: 250,
-    allowInjection: true,
-  });
-}
-
-async function autoResumeNavigation({
-  controller,
-  result,
-  runtime,
-  sessionStore,
-  maxResumes = 3,
-}) {
-  let current = result;
-
-  for (let count = 0; count < maxResumes && current?.waitingForNavigation; count += 1) {
-    await runtime.waitForPageReady();
-    const session = await sessionStore.getSession(CLOUD_TAB_ID);
-
-    current = await controller.continueRun(CLOUD_TAB_ID, {
-      type: "navigation_completed",
-      surface: session.surface || BROWSER_DOM_SURFACE,
-      runId: session.runId,
-      step: Number(session.pendingStep || session.step || 0) + 1,
-      reason: "navigation_completed",
-      meta: { afterNavigation: true },
-    });
-  }
-
-  return current;
-}
-
-async function maybeAutoConfirm({
-  autoConfirm,
-  controller,
-  result,
-  sessionStore,
-}) {
-  const session = await sessionStore.getSession(CLOUD_TAB_ID);
-
-  if (
-    autoConfirm &&
-    result?.paused &&
-    session.pausedReason === "awaiting_success_confirmation"
-  ) {
-    return controller.confirmSuccess(CLOUD_TAB_ID);
-  }
-
-  return result;
-}
-
-function statusForResult(result, session) {
-  if (result?.completed) return "completed";
-  if (result?.accessRequired) {
-    return result.reason || "access_required";
-  }
-  if (result?.waitingForNavigation) return "waiting_for_navigation";
-  if (result?.paused) return session.pausedReason || result.reason || "paused";
-  if (result?.stopped) return result.reason || "stopped";
-  return result?.ok ? "ok" : "unknown";
-}
+import { loadBrowserbaseChat, openBrowserbaseChat } from "./runCodex.js";
 
 export async function runCloudWebGpt({
-  url,
-  goal,
-  backend,
-  projectId,
-  autoConfirm = true,
-  logsDir = "",
-  timeoutMs = 120000,
-  logStream = process.stdout,
-  onEvent,
-  onEventLogReady,
-  onSessionReady,
+  url, goal, projectId, logsDir, plannerRoot, timeoutMs = 120_000, logStream = process.stdout,
+  onEvent, onEventLogReady, onSessionReady, signal, connectUrl = process.env.BROWSERBASE_CONNECT_URL,
 } = {}) {
-  const browserbase = await createBrowserbaseSession({ projectId });
-  if (typeof onSessionReady === "function") {
-    await onSessionReady({
-      browserbaseSessionId: browserbase.sessionId,
-      sessionUrl: browserbase.sessionUrl,
-      liveViewUrl: browserbase.liveViewUrl,
-    });
+  // Preflight the common runner and exact browser verifier before creating a provider session.
+  const runtime = await loadBrowserbaseChat({ logsDir, plannerRoot });
+  const destination = URL.parse(url);
+  if (destination?.protocol !== "https:" || destination.username || destination.password ||
+      typeof goal !== "string" || !goal.trim() || goal.length > 4_000) {
+    throw new Error("Supply a selected HTTPS page and a text goal.");
   }
-  const browser = await connectPlaywrightBrowser(browserbase.connectUrl);
-  const context = browser.contexts()[0] || (await browser.newContext());
-  const page = context.pages()[0] || (await context.newPage());
-
-  const sessionStore = createCloudSessionStore();
-  const runtime = createBrowserbaseRuntime({
-    page,
-    navigationTimeoutMs: timeoutMs,
-  });
-  const host = createCloudHost({ runtime });
-  const { eventSink, eventLogPath } = await createCloudEventSink({
-    logsDir,
-    runLabel: "browserbase",
-    stream: logStream,
-    onEvent,
-  });
-  if (typeof onEventLogReady === "function") {
-    await onEventLogReady({ eventLogPath });
+  if (connectUrl && URL.parse(connectUrl)?.protocol !== "wss:") {
+    throw new Error("Browserbase connections require a secure WebSocket endpoint.");
   }
-  const plannerAdapter = createWebGptPlannerAdapter({ baseUrl: backend });
-
-  const controller = createControllerCore({
-    plannerAdapter,
-    runtime,
-    sessionStore,
-    eventSink,
-    host,
-  });
-
-  controller.registerTabHandlers();
-
+  const controller = new AbortController();
+  const runSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+  runSignal.throwIfAborted();
+  const browserbase = connectUrl ? { connectUrl } : await createBrowserbaseSession({ projectId });
+  const references = { browserbaseSessionId: browserbase.sessionId || "", sessionUrl: browserbase.sessionUrl || "",
+    liveViewUrl: browserbase.liveViewUrl || "" };
+  await onSessionReady?.(references);
+  const { eventSink, eventLogPath } = await createCloudEventSink({ logsDir, runLabel: "browserbase", stream: logStream, onEvent });
+  await onEventLogReady?.({ eventLogPath });
+  let browser;
+  let bound;
+  let eventWrites = Promise.resolve();
+  let summary = "";
+  let question;
+  let status = "failed";
   try {
-    await loadInitialPage(runtime, url);
-
-    let result = await controller.startAgent(
-      CLOUD_TAB_ID,
-      goal,
-      {},
-      false,
-      "",
-      BROWSER_DOM_SURFACE,
-      null,
-      [],
-    );
-
-    result = await autoResumeNavigation({
-      controller,
-      result,
-      runtime,
-      sessionStore,
-    });
-
-    result = await maybeAutoConfirm({
-      autoConfirm,
-      controller,
-      result,
-      sessionStore,
-    });
-
-    const session = await sessionStore.getSession(CLOUD_TAB_ID);
-
-    return {
-      ok: Boolean(result?.ok && !result?.accessRequired),
-      status: statusForResult(result, session),
-      browserbaseSessionId: browserbase.sessionId,
-      sessionUrl: browserbase.sessionUrl,
-      liveViewUrl: browserbase.liveViewUrl,
-      plannerRunId: session.runId || "",
-      eventLogPath,
-      summary: result?.summary || result?.message || session.finalResult?.summary || "",
-      finalResult: result?.finalResult || session.finalResult || null,
-      result,
-    };
+    try {
+      browser = await connectPlaywrightBrowser(browserbase.connectUrl, { timeout: timeoutMs, noDefaults: true });
+    } catch {
+      throw new Error("Could not attach to the Browserbase browser.");
+    }
+    let selected = destination.href;
+    if (!connectUrl) {
+      const context = browser.contexts()[0];
+      const page = context?.pages()[0];
+      if (!page) throw new Error("Browserbase did not provide a browser page.");
+      await page.goto(selected, { waitUntil: "domcontentloaded", timeout: timeoutMs });
+      selected = page.url();
+    }
+    const messageId = randomUUID();
+    bound = await openBrowserbaseChat({ ...runtime, browser, url: selected, goal, signal: runSignal, emit(frame) {
+      eventWrites = eventWrites.then(() => eventSink.addEvent(0, {
+        kind: frame.type, ...(frame.activity && { activity: frame.activity }), ...(frame.type === "run" && { status: frame.status }),
+      })).catch(() => {});
+      if (frame.type === "chat" && frame.message.role === "assistant") summary = frame.message.text;
+      if (frame.type === "prompt") {
+        question = frame.prompt.message;
+        bound?.conversation.interrupt(messageId);
+      }
+    } });
+    const result = await bound.conversation.turn(goal, messageId);
+    status = question ? "awaiting_user" : result?.interrupted ? "stopped" : "completed";
+    await eventWrites;
+    return { ...references, ok: status === "completed", status, summary, eventLogPath,
+      plannerRunId: bound.runId, finalResult: question ? { question } : null };
   } finally {
-    await browser.close().catch(() => {});
+    controller.abort(new Error("The Browserbase run is closed."));
+    try {
+      if (bound) {
+        try { await bound.conversation.close(); bound.conversation.trace.finish(status); }
+        finally { await bound.close(); }
+      }
+    } finally {
+      await browser?.close().catch(() => {});
+    }
   }
 }

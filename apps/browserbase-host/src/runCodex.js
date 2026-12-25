@@ -3,33 +3,20 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { connectPlaywrightBrowser } from "./browserbaseClient.js";
-import { bindBrowserbaseCodexHost, loadCodexPageRuntime } from "./codexHost.js";
+import { bindBrowserbaseCodexHost } from "./codexHost.js";
+import { loadPageTools } from "./pageTools.js";
 import { defaultLogsDir, repoRoot } from "./paths.js";
 
-const defaultPlannerRoot = path.resolve(repoRoot, "../webgpt-backend/web-agent-chrome-extension/BackEnd/planner-server");
-const extensionDir = path.join(repoRoot, "apps/extension-host/dist-extension");
-const terminalControls = "Send a follow-up, type :new for a new chat, or type :quit to exit.";
+const defaultPlannerRoot = path.resolve(repoRoot, "../webgpt-backend");
+const terminalControls = "Send a follow-up, type :stop to interrupt, :new for a new chat, or :quit to exit.";
 
-function projectionConfig(backend, credential) {
-  if (!credential || /\s/u.test(credential)) {
-    throw new Error("Set PLANNER_CONTEXT_API_TOKEN to the token configured on the planner backend.");
-  }
-  const url = URL.parse(backend);
-  const loopback = url && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
-  if (!url || !(url.protocol === "https:" || (url.protocol === "http:" && loopback)) ||
-      url.username || url.password || url.search || url.hash) {
-    throw new Error("Use an HTTPS planner backend or a local HTTP planner backend on loopback.");
-  }
-  return { url: new URL("/planner-context/prepare", url).href, credential };
-}
-
-function loadLocalRunner(plannerRoot) {
+export function loadLocalRunner(plannerRoot = process.env.WEBGPT_CODEX_PLANNER_ROOT || defaultPlannerRoot) {
   const localRequire = createRequire(path.resolve(plannerRoot, "package.json"));
   let entry;
   try {
     entry = localRequire.resolve("backend/codex-browser");
   } catch {
-    throw new Error("Set WEBGPT_CODEX_PLANNER_ROOT to a planner-server checkout with the Codex runner export.");
+    throw new Error("Set WEBGPT_CODEX_PLANNER_ROOT to a webgpt-backend checkout with the Codex runner export.");
   }
   const runner = localRequire(entry);
   const { openCodexConversation } = runner;
@@ -89,11 +76,13 @@ export async function runCodexTerminal({
     }
     const current = chat;
     current.hadTurn = true;
-    current.turn = Promise.resolve().then(() => current.conversation.turn(text)).catch(error => {
+    current.messageId = randomBytes(12).toString("hex");
+    current.turn = Promise.resolve().then(() => current.conversation.turn(text, current.messageId)).catch(error => {
       if (!signal?.aborted && !current.controller.signal.aborted) {
         fail(current.conversation.signal?.reason || error);
       }
     }).finally(() => {
+      current.messageId = undefined;
       current.turn = undefined;
       current.prompt = undefined;
     });
@@ -129,6 +118,10 @@ export async function runCodexTerminal({
       const text = line.trim();
       if (!text) continue;
       if (text === ":quit") break;
+      if (text === ":stop") {
+        if (chat.messageId) chat.conversation.interrupt(chat.messageId);
+        continue;
+      }
       if (text === ":new") {
         if (chat.turn) {
           logStream.write("Finish the current turn before starting a new chat.\n");
@@ -160,19 +153,48 @@ export async function runCodexTerminal({
   if (failure) throw failure;
 }
 
+export async function openBrowserbaseChat({ browser, url, goal, signal, emit, artifactsRoot, runner, runtime }) {
+  const bound = await bindBrowserbaseCodexHost({ browser, url, signal, runtime, workerRuntime: runner });
+  try {
+    const runId = `codex_${randomBytes(12).toString("hex")}`;
+    const conversation = runner.openCodexConversation({
+      hostKind: "browserbase",
+      runId,
+      original: { ...bound.binding, goal },
+      boundRuntimeIdentity: runtime.runtimeIdentity,
+      profileId: runner.BROWSERBASE_PROFILE_ID,
+      artifactsRoot,
+      registryRoot: runner.resolveCodexArtifactsRoot(),
+      signal,
+      host: bound.host,
+      runBrowserCell: bound.runBrowserCell,
+      writePause: bound.writePause,
+      emit,
+    });
+    return { conversation, runId, close: bound.close };
+  } catch (error) {
+    await bound.close();
+    throw error;
+  }
+}
+
+export async function loadBrowserbaseChat({ logsDir, plannerRoot } = {}) {
+  return {
+    runner: loadLocalRunner(plannerRoot),
+    runtime: await loadPageTools(),
+    artifactsRoot: path.resolve(logsDir || defaultLogsDir, "browserbase-codex"),
+  };
+}
+
 export async function runBrowserbaseCodex({
-  url, goal, backend, logsDir, timeoutMs, signal,
-  plannerRoot = process.env.WEBGPT_CODEX_PLANNER_ROOT || defaultPlannerRoot,
+  url, goal, logsDir, timeoutMs, signal, plannerRoot,
 }) {
   const connectUrl = process.env.BROWSERBASE_CONNECT_URL;
   const endpoint = URL.parse(connectUrl || "");
   if (endpoint?.protocol !== "wss:") {
     throw new Error("Set BROWSERBASE_CONNECT_URL to the existing Browserbase secure WebSocket endpoint.");
   }
-  const projectionEndpoint = projectionConfig(backend, process.env.PLANNER_CONTEXT_API_TOKEN);
-  const artifactsRoot = path.resolve(logsDir || defaultLogsDir, "browserbase-codex");
-  const { openCodexConversation, BROWSERBASE_PROFILE_ID } = loadLocalRunner(plannerRoot);
-  const runtime = await loadCodexPageRuntime({ extensionDir });
+  const runtime = await loadBrowserbaseChat({ logsDir, plannerRoot });
   signal?.throwIfAborted();
 
   let browser;
@@ -182,28 +204,9 @@ export async function runBrowserbaseCodex({
     throw new Error("Could not attach to the configured Browserbase endpoint. Check that the session is still running.");
   }
   try {
-    process.stderr.write(`Attached to Browserbase. Codex artifacts: ${artifactsRoot}\n`);
-    await runCodexTerminal({ goal, signal, async openChat({ goal: initialGoal, signal: chatSignal, emit }) {
-      const bound = await bindBrowserbaseCodexHost({ browser, url, runtime, goal: initialGoal, signal: chatSignal });
-      try {
-        const conversation = openCodexConversation({
-          hostKind: "browserbase",
-          runId: `codex_${randomBytes(12).toString("hex")}`,
-          original: { ...bound.binding, goal: initialGoal },
-          boundRuntimeIdentity: runtime.runtimeIdentity,
-          profileId: BROWSERBASE_PROFILE_ID || "browserbase-local",
-          artifactsRoot,
-          signal: chatSignal,
-          host: bound.host,
-          emit,
-          projectionEndpoint,
-        });
-        return { conversation, close: bound.close };
-      } catch (error) {
-        await bound.close();
-        throw error;
-      }
-    } });
+    process.stderr.write(`Attached to Browserbase. Codex artifacts: ${runtime.artifactsRoot}\n`);
+    await runCodexTerminal({ goal, signal, openChat: ({ goal: initialGoal, signal: chatSignal, emit }) =>
+      openBrowserbaseChat({ ...runtime, browser, url, goal: initialGoal, signal: chatSignal, emit }) });
   } finally {
     // Over CDP, closing the Playwright connection disconnects its transport.
     await browser.close().catch(() => {});

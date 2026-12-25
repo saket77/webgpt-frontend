@@ -235,7 +235,6 @@
       group?.area,
       group?.phone,
       group?.websiteUrl || group?.websiteText,
-      group?.yelpUrl,
       group?.openStatusText,
       group?.snippet,
     ]
@@ -248,8 +247,7 @@
 
   function stateGroupEntityKey(group, state = {}) {
     return normalizeText(
-      group?.yelpUrl ||
-        group?.websiteUrl ||
+      group?.websiteUrl ||
         group?.businessName ||
         group?.fullAddress ||
         group?.phone ||
@@ -270,7 +268,7 @@
       0,
       1000,
     );
-    const href = normalizeText(group?.yelpUrl || group?.websiteUrl || "");
+    const href = normalizeText(group?.websiteUrl || "");
     const bounds =
       group?.bounds && typeof group.bounds === "object"
         ? {

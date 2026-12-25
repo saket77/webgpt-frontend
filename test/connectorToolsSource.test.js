@@ -19,9 +19,8 @@ test("connector-tools registry exposes register/has/run on a content-script glob
 });
 
 test("connectorTools.js is injected before the site adapters", async () => {
-  const { PAGE_RUNTIME_SCRIPT_FILES } = await import(
-    "../packages/page-runtime/src/manifest.js",
-  );
+  const { pageRuntimeScriptFilesFor } = await import("../packages/page-runtime/src/layers.js");
+  const PAGE_RUNTIME_SCRIPT_FILES = pageRuntimeScriptFilesFor(["greenhouse.application"]);
 
   // Must load before greenhouse (which registers a connector executor at load time).
   const connectorIndex = PAGE_RUNTIME_SCRIPT_FILES.indexOf(
@@ -32,29 +31,6 @@ test("connectorTools.js is injected before the site adapters", async () => {
   );
   assert.ok(connectorIndex !== -1 && greenhouseIndex !== -1);
   assert.ok(connectorIndex < greenhouseIndex, "connectorTools must load before greenhouse");
-});
-
-test("browser runtime uses revisioned content-script protocol before extraction and actions", () => {
-  const browserSource = readSource("apps/extension-host/src/background/runtime/browser.js");
-  const agentSource = readSource("apps/extension-host/src/content-scripts/agent.js");
-
-  assert.match(
-    browserSource,
-    /const CONTENT_SCRIPT_PROTOCOL_REVISION = "webgpt-content-runtime-v2"/,
-  );
-  assert.match(
-    agentSource,
-    /const CONTENT_SCRIPT_PROTOCOL_REVISION = "webgpt-content-runtime-v2"/,
-  );
-  assert.match(browserSource, /type: PING_MESSAGE_TYPE/);
-  assert.match(browserSource, /response\.protocolRevision === CONTENT_SCRIPT_PROTOCOL_REVISION/);
-  assert.match(browserSource, /type: EXTRACT_STATE_MESSAGE_TYPE/);
-  assert.match(browserSource, /type: RUN_ACTIONS_MESSAGE_TYPE/);
-  assert.match(agentSource, /const PING_MESSAGE_TYPE = "PING_WEBGPT_CONTENT_SCRIPT"/);
-  assert.match(agentSource, /const EXTRACT_STATE_MESSAGE_TYPE = "WEBGPT_EXTRACT_STATE_V2"/);
-  assert.match(agentSource, /const RUN_ACTIONS_MESSAGE_TYPE = "WEBGPT_RUN_ACTIONS_V2"/);
-  assert.match(agentSource, /function protocolMatches/);
-  assert.match(agentSource, /connectorToolNames/);
 });
 
 test("adapter registry collects provideTools into state.connectorTools", () => {

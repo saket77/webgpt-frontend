@@ -7,9 +7,12 @@ import { runCodexTerminal } from "../apps/browserbase-host/src/runCodex.js";
 
 const sink = { write() {} };
 
-test("Browserbase CLI keeps Classic as the default and accepts the interactive Codex planner", () => {
+test("Browserbase CLI defaults to interactive Codex and supports one-turn cloud execution", () => {
   const args = ["--url", "https://example.test/", "--goal", "Read the page"];
-  assert.equal(parseArgs(args).planner, "classic");
+  assert.equal(parseArgs(args).planner, "codex");
+  const cloud = parseArgs([...args, "--planner", "cloud", "--json"]);
+  assert.equal(cloud.planner, "cloud");
+  assert.doesNotThrow(() => validateOptions(cloud));
   const codex = parseArgs([...args, "--planner", "codex"]);
   assert.equal(codex.planner, "codex");
   assert.doesNotThrow(() => validateOptions(codex));

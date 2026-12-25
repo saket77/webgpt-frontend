@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -78,6 +79,11 @@ export async function buildPageRuntime({
   await mkdir(path.join(resolvedOutputRoot, "assets", "adapters"), {
     recursive: true,
   });
+
+  const require = createRequire(import.meta.url);
+  const acornRoot = path.dirname(require.resolve("acorn/package.json"));
+  await copyFile(path.join(acornRoot, "dist", "acorn.mjs"), path.join(resolvedOutputRoot, "host-stage-parser.mjs"));
+  await copyFile(path.join(acornRoot, "LICENSE"), path.join(resolvedOutputRoot, "host-stage-parser.LICENSE"));
 
   const webMcpSource = await composeSourceFiles(PAGE_RUNTIME_WEBMCP_SCRIPT_FILES);
   const preludeSource = await composeSourceFiles(PAGE_RUNTIME_PRELUDE_SCRIPT_FILES);

@@ -1,124 +1,46 @@
-# Contributing To WebGPT Frontend
+# Contributing to Patchwork
 
-This repository is the frontend runtime workspace for WebGPT: shared browser-agent packages, a Chrome extension host, a Browserbase cloud-browser host, sidepanel UI, and planner-backend integration surfaces.
+| Area | Entry point |
+| --- | --- |
+| Chrome side panel | [React app](apps/extension-host/sidepanel-app/src/App.tsx) |
+| Chrome admission, debugger and socket | [Chrome host](apps/extension-host/src/background/runtime/codexBrowser.js) |
+| Chrome verification and reviewed tool execution | [Page runtime](apps/extension-host/src/background/runtime/codexPageRuntime.js) |
+| Browserbase terminal and runner | [Codex host entry](apps/browserbase-host/src/runCodex.js) |
+| Browserbase document binding and reviewed tools | [CDP host](apps/browserbase-host/src/codexHost.js) and [page tools](apps/browserbase-host/src/pageTools.js) |
+| Shared workflow, proof and recovery | [Browser session](packages/page-runtime/src/browser-session.js) |
+| Optional async Browserbase service | [Cloud service](apps/webgpt-cloud-service/README.md) |
 
-The planner itself is intentionally outside this repository. Contributions should keep the frontend useful with compatible backends without moving planner-specific logic into the browser extension.
+Keep the transport responsible for attaching to the correct page, detecting
+document changes and returning receipts. The [shared package](packages/page-runtime/README.md)
+checks reviewed tools and evidence. Keep site-specific decisions out of host
+and planner code. The package also supports [optional page adapters](packages/page-runtime/docs/site-adapter-authoring.md).
 
-## Where To Make Changes
+## Local checks
 
-- Put reusable DOM extraction, browser action execution, connector tools, and site adapters in `packages/page-runtime/src/`.
-- Put host-agnostic planner loop and command-flow changes in `packages/controller-core/src/`.
-- Put shared planner HTTP contract code in `packages/planner-http-adapter/src/`.
-- Put Chrome extension orchestration, browser/runtime adapters, settings, auth, and service-worker changes in `apps/extension-host/src/`.
-- Put Browserbase cloud host orchestration and Playwright runtime code in `apps/browserbase-host/src/`.
-- Put sidepanel UI changes in `apps/extension-host/sidepanel-app/src/`.
-- Put integration and contributor documentation in `docs/` or this folder.
+Use Node 24 and run the following from the workspace root.
 
-## Package Boundaries
-
-The host apps should behave like external consumers of the shared packages:
-
-- `apps/extension-host` imports shared WebGPT code through `@webgpt/controller-core`, `@webgpt-mundhada/page-runtime`, and `@webgpt-mundhada/planner-http-adapter`.
-- `apps/browserbase-host` imports shared WebGPT code through the same package names.
-- Do not add new `apps/* -> packages/*/src` relative imports in host source.
-- Keep Node-only helpers behind explicit subpaths such as `@webgpt-mundhada/page-runtime/node`.
-
-The Chrome extension build copies shared package source into `apps/extension-host/dist-extension` and rewrites package imports to local dist paths. Source code should still use package imports.
-
-## Supported Contribution Paths
-
-### Backend Compatibility
-
-Contributors can make the frontend work with more backends by:
-
-- implementing the documented HTTP contract in another service
-- adding or improving planner adapter glue in the frontend
-- improving backend configuration UX and capability surfacing
-
-The contract lives in [docs/planner-adapter-contract.md](./docs/planner-adapter-contract.md), and the default HTTP API is described by [docs/planner-http-api.openapi.yaml](./docs/planner-http-api.openapi.yaml).
-
-### Browser-Side Intelligence
-
-Contributors can improve how the frontend understands and acts on pages by:
-
-- improving generic extraction in `packages/page-runtime/src/content-scripts/extract-state/`
-- improving runner behavior in `packages/page-runtime/src/content-scripts/runner/`
-- adding state-only or connector-enabled site adapters in `packages/page-runtime/src/content-scripts/adapters/`
-
-Start with the [site adapter authoring guide](./packages/page-runtime/docs/site-adapter-authoring.md) before adding an adapter. State-only adapters should enrich extracted state without mutating the page. Connector-enabled adapters may expose narrowly scoped DOM-backed tools through `provideTools()` and `WebGPTConnectorTools`, but those executors must reuse the adapter's page model, avoid hidden planning decisions, and never call planner services directly. When local host authority is required, keep DOM target discovery and the model-safe schema in the adapter, put private routing in the descriptor's `execution` record, and ensure the host intercepts sensitive arguments before page execution.
-
-For website-native semantic tools, read [docs/webmcp.md](./docs/webmcp.md). Do not duplicate a site's native WebMCP capability as a connector unless WebMCP is unavailable and the compatibility behavior is intentional.
-
-## Local Workflow
-
-### Build The Extension
-
-```bash
-npm install
+```sh
+npm ci
 npm run build
-```
-
-### Lint The Sidepanel
-
-```bash
-cd apps/extension-host/sidepanel-app
-npm run lint
-```
-
-### Manual Verification
-
-Before opening a PR, verify the change in a loaded unpacked extension:
-
-1. Run `npm run build`
-2. Reload the unpacked extension in Chrome
-3. Open the sidepanel on a normal web page
-4. Confirm the behavior you changed still works end to end
-
-Load `apps/extension-host/dist-extension` as the unpacked extension. Run `npm run smoke:extension` before manual verification to catch missing service-worker, sidepanel, icon, or content-script build outputs.
-
-For WebMCP changes, also run `node --test test/webMcpSource.test.js test/controlValueExtraction.test.js test/controllerCore.test.mjs test/browserbaseHost.test.mjs`, then use headed Chrome with WebMCP enabled to verify discovery, read and mutation execution under run-start consent, and fresh-state effect verification.
-
-### Browserbase Cloud Host Smoke
-
-The cloud host is a local CLI/API app for proving WebGPT can run inside Browserbase cloud browsers while using the same planner backend:
-
-```bash
+npm run smoke:extension
 npm run smoke:cloud
+npm test
 ```
 
-Live Browserbase runs require `BROWSERBASE_API_KEY`, `BROWSERBASE_PROJECT_ID`, and a compatible backend. The Browserbase host loads ignored `.env.local` files from the repository root and from `apps/browserbase-host/`.
+The extension smoke check inspects the generated unpacked extension. The
+cloud smoke check validates CLI arguments without opening a browser session.
+For package changes run `npm run test:page-runtime:tarball` to install and
+load the package in a clean temporary consumer.
 
-```bash
-npm run cloud:run -- --eprocure --backend http://localhost:3000
+To exercise Chrome against synthetic pages, build the extension and use a
+local Chromium executable that supports unpacked extensions. The Browserbase
+host test also needs the sibling backend and its dependencies.
+
+```sh
+WEBGPT_TEST_EXTENSION_CHROMIUM=1 \
+WEBGPT_TEST_CHROMIUM_EXECUTABLE="$CHROMIUM_EXECUTABLE_PATH" \
+node --test test/codexExtensionChromium.test.mjs test/reviewedPortableBrowser.test.mjs apps/browserbase-host/test/patchwork.test.mjs
 ```
 
-Keep cloud host changes behind host adapters. The Browserbase host should reuse `@webgpt-mundhada/page-runtime`, `@webgpt/controller-core`, and `@webgpt-mundhada/planner-http-adapter`; it should not import Chrome extension settings, sidepanel code, or Chrome APIs.
-
-Browserbase host v1 supports browser DOM state, page-runtime adapters, connector tools, replay batches where possible, ask-human terminal status, Browserbase Live View, and JSONL logs. Google Sheets, Microsoft Excel, Browserbase Contexts, scheduler, and email summaries are not included in v1.
-
-For backend-related changes, also verify that:
-
-1. the backend configuration UI can point to a compatible backend
-2. the simple backend example in `examples/simple-backend/` still starts
-3. any route or payload changes are reflected in the contract docs and OpenAPI file
-
-## Documentation Impact
-
-Before treating a feature as done, check whether the change affects:
-
-- `README.md` for user-facing workflow, architecture, commands, or project layout
-- `CLAUDE.md` for future-agent operating guidance
-- `docs/planner-adapter-contract.md` or `docs/planner-http-api.openapi.yaml` for backend payloads or command vocabulary
-- `docs/runtime-authoring.md`, `packages/page-runtime/docs/site-adapter-authoring.md`, or `docs/surfaces/*` for runtime/adapter behavior
-- `docs/webmcp.md` when semantic page-tool discovery, routing, execution, evidence, limits, or safety changes
-- `SECURITY.md` for credentials, cloud execution, host permissions, or sensitive logs
-- user skills under `~/.codex/skills` when the repeatable workflow changed
-
-If no docs update is needed, say why in the final handoff.
-
-## Keep Changes Focused
-
-- Prefer small, direct changes over new layers or abstractions.
-- Keep backend-specific logic out of the generic controller when possible.
-- Treat the frontend as an execution engine first, not the planner brain.
-- Update docs when the contract or contributor workflow changes.
+These tests use temporary browser profiles, an intercepted fixture and local
+loopback servers. A live Browserbase run requires separate provider access.

@@ -96,32 +96,22 @@ before(async () => {
   await buildPageRuntime();
 });
 
-test("the Chrome and Browserbase aggregate and the full selective catalog retain their released compositions", async () => {
+test("Chrome and Browserbase use generic layers and packaged site adapters require explicit selection", async () => {
   assert.deepEqual(PAGE_RUNTIME_SCRIPT_FILES, [
     ...PAGE_RUNTIME_WEBMCP_SCRIPT_FILES,
     ...PAGE_RUNTIME_PRELUDE_SCRIPT_FILES,
     ...Object.values(PAGE_RUNTIME_AGGREGATE_ADAPTER_SCRIPT_FILES),
     ...PAGE_RUNTIME_TAIL_SCRIPT_FILES,
   ]);
-  assert.equal(PAGE_RUNTIME_SCRIPT_FILES.length, 30);
-  assert.deepEqual(PAGE_RUNTIME_ADAPTER_IDS, [
-    "canvas.quiz",
-    "yelp.local",
-    "ncm_movie_calendar.local",
-    "docusign.local",
-    "dotloop.local",
-    "ashby.application",
-    "greenhouse.application",
-    "investorgain.ipo_gmp_report",
-    "eprocure.latest_active_tenders",
-    "whatsapp.web",
-  ]);
+  assert.deepEqual(PAGE_RUNTIME_AGGREGATE_ADAPTER_SCRIPT_FILES, {});
+  assert.deepEqual(PAGE_RUNTIME_SCRIPT_FILES, pageRuntimeScriptFilesFor([], { includeWebMcp: true }));
+  assert.deepEqual(PAGE_RUNTIME_ADAPTER_IDS, ["ashby.application", "greenhouse.application", "whatsapp.web"]);
   assert.deepEqual(SELECTIVE_SOURCE_FILES, pageRuntimeScriptFilesFor(PAGE_RUNTIME_ADAPTER_IDS, { includeWebMcp: true }));
-  assert.equal(PAGE_RUNTIME_IDENTITY_VERSION, "1.0.0-rc.4");
+  assert.equal(PAGE_RUNTIME_IDENTITY_VERSION, "1.0.0-rc.5");
   assert.equal(digest((await sources(PAGE_RUNTIME_SCRIPT_FILES.slice(PAGE_RUNTIME_WEBMCP_SCRIPT_FILES.length)))
-    .join(LAYER_SOURCE_SEPARATOR)), "c8ab9664c8559f03410c1ab37fe12f5f1f152eb4fbceed482ac76afca8f2d7db");
+    .join(LAYER_SOURCE_SEPARATOR)), "c910b705fce4a938aeaca4b8b1cdaf2aff7dbc2e4fe0c3415aa388b6c0cb34fa");
   const selective = await readPageRuntime({ adapterIds: PAGE_RUNTIME_ADAPTER_IDS });
-  assert.equal(selective.compositionHash, "86ec713587e850420cdeb1df24bb768ea35d2855acd61b0b343d6a89ee4b1560");
+  assert.equal(selective.compositionHash, "51520478d12ce59ede14b8b11bf71a5cf8c786d9860f2aacbf54cd1e40045608");
 });
 
 test("selection supports zero or many adapters in canonical order with optional WebMCP", () => {
@@ -131,15 +121,15 @@ test("selection supports zero or many adapters in canonical order with optional 
   ]);
   assert.deepEqual(
     pageRuntimeScriptFilesFor(
-      ["eprocure.latest_active_tenders", "ashby.application", "canvas.quiz"],
+      ["whatsapp.web", "greenhouse.application", "ashby.application"],
       { includeWebMcp: true },
     ),
     [
       ...PAGE_RUNTIME_WEBMCP_SCRIPT_FILES,
       ...PAGE_RUNTIME_PRELUDE_SCRIPT_FILES,
-      PAGE_RUNTIME_ADAPTER_SCRIPT_FILES["canvas.quiz"],
       PAGE_RUNTIME_ADAPTER_SCRIPT_FILES["ashby.application"],
-      PAGE_RUNTIME_ADAPTER_SCRIPT_FILES["eprocure.latest_active_tenders"],
+      PAGE_RUNTIME_ADAPTER_SCRIPT_FILES["greenhouse.application"],
+      PAGE_RUNTIME_ADAPTER_SCRIPT_FILES["whatsapp.web"],
       ...PAGE_RUNTIME_TAIL_SCRIPT_FILES,
     ],
   );
@@ -246,9 +236,9 @@ test("reader returns zero or many verified adapter layers in canonical order", a
 
   const selected = await readPageRuntime({
     adapterIds: [
-      "eprocure.latest_active_tenders",
+      "whatsapp.web",
       "greenhouse.application",
-      "canvas.quiz",
+      "ashby.application",
     ],
     expectedRuntimeAbi: PAGE_RUNTIME_ABI,
     includeWebMcp: true,
@@ -256,9 +246,9 @@ test("reader returns zero or many verified adapter layers in canonical order", a
   assert.equal(selected.releaseVersion, PAGE_RUNTIME_RELEASE_VERSION);
   assert.equal(selected.runtimeAbi, PAGE_RUNTIME_ABI);
   assert.deepEqual(selected.adapters.map(({ id }) => id), [
-    "canvas.quiz",
+    "ashby.application",
     "greenhouse.application",
-    "eprocure.latest_active_tenders",
+    "whatsapp.web",
   ]);
   assert.deepEqual(runtimeLayers(selected).map(({ kind }) => kind), [
     "prelude",
@@ -304,7 +294,7 @@ test("reader couples manifest metadata to the installed package and catalog", as
     (manifest) => { manifest.releaseVersion = "99.0.0"; },
     (manifest) => { manifest.adapters["ashby.application"].priority = -1; },
     (manifest) => { manifest.adapters["ashby.application"].matchHints = {}; },
-    (manifest) => { delete manifest.adapters["eprocure.latest_active_tenders"]; },
+    (manifest) => { delete manifest.adapters["whatsapp.web"]; },
   ]) {
     const packageRoot = await temporaryPackage(t);
     await rewriteManifest(packageRoot, mutate);
@@ -334,10 +324,10 @@ test("reader rejects malformed, missing, or modified release files", async (t) =
   );
 
   const missingAssetRoot = await temporaryPackage(t);
-  await unlink(path.join(missingAssetRoot, "dist/assets/adapters/canvas.quiz.js"));
+  await unlink(path.join(missingAssetRoot, "dist/assets/adapters/ashby.application.js"));
   await assert.rejects(
     readPageRuntimeFromRoot(missingAssetRoot, {
-      adapterIds: ["canvas.quiz"],
+      adapterIds: ["ashby.application"],
     }),
     rejectsWithCode(PAGE_RUNTIME_ERROR_CODES.ASSET_MISSING),
   );
@@ -394,6 +384,8 @@ test("package boundary exposes no legacy application-runtime API", async () => {
     ".",
     "./browser-session",
     "./catalog",
+    "./host-stage-cdp",
+    "./host-stage-parser",
     "./layers",
     "./manifest",
     "./node",

@@ -1,6 +1,5 @@
 import { createServer } from "node:http";
 import { validateCreateCloudRunRequest } from "./validation.js";
-import { listRoutineTemplates } from "./templates.js";
 import {
   validateCreateRoutineRequest,
   validatePatchRoutineRequest,
@@ -98,14 +97,6 @@ export function createCloudRunHttpHandler({ store, queue, config }) {
           ok: true,
           service: "webgpt-cloud-service",
           sqlite: true,
-        });
-        return;
-      }
-
-      if (req.method === "GET" && url.pathname === "/routine-templates") {
-        sendJson(res, 200, {
-          ok: true,
-          templates: listRoutineTemplates(),
         });
         return;
       }

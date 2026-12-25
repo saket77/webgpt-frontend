@@ -87,7 +87,6 @@ function createRunnerContext({ runConnector, runWebMcp } = {}) {
     },
     primitives: {},
     trace: {
-      buildReplayTarget() {},
       buildResolvedControlTrace() {},
       buildScrollTrace() {},
       buildExtractTrace() {},
@@ -471,18 +470,11 @@ test("WebMCP execution safely bounds cyclic and oversized untrusted output", asy
   );
 });
 
-test("runner routes WebMCP actions before connector fallback and replay rejects them", () => {
+test("runner routes WebMCP actions before connector fallback", () => {
   const actionsSource = fs.readFileSync(
     path.join(
       ROOT,
       "packages/page-runtime/src/content-scripts/runner/actions.js",
-    ),
-    "utf8",
-  );
-  const replaySource = fs.readFileSync(
-    path.join(
-      ROOT,
-      "packages/page-runtime/src/content-scripts/runner/replayRunner.js",
     ),
     "utf8",
   );
@@ -495,7 +487,6 @@ test("runner routes WebMCP actions before connector fallback and replay rejects 
 
   assert.ok(webMcpRouteIndex >= 0);
   assert.ok(webMcpRouteIndex < connectorFallbackIndex);
-  assert.match(replaySource, /WebMCP actions cannot be replayed/);
 });
 
 test("runner executes mixed connector and WebMCP actions in planner order", async () => {
@@ -601,26 +592,7 @@ test("runner records the throwing action and leaves the remaining mixed tail une
   assert.match(execution.results[1].result.error, /schema changed/);
 });
 
-test("extension host strips only frame routing before sending WebMCP actions", () => {
-  const source = fs.readFileSync(
-    path.join(
-      ROOT,
-      "apps/extension-host/src/background/runtime/browser.js",
-    ),
-    "utf8",
-  );
-  const sanitizer = source.slice(
-    source.indexOf("function sanitizeActionsForRunner"),
-    source.indexOf("function resolveExecutionFrameId"),
-  );
-
-  assert.match(sanitizer, /const \{ frameId, \.\.\.rest \} = action/);
-  assert.doesNotMatch(sanitizer, /executor:/);
-  assert.doesNotMatch(sanitizer, /webMcp:/);
-  assert.doesNotMatch(sanitizer, /arguments:/);
-});
-
-test("webMcp.js is injected before state extraction in every runtime host", async () => {
+test("the optional WebMCP layer precedes state extraction when included", async () => {
   const { PAGE_RUNTIME_SCRIPT_FILES } = await import(
     "../packages/page-runtime/src/manifest.js",
   );

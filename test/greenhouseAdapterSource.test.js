@@ -10,9 +10,8 @@ function readSource(relativePath) {
 }
 
 test("Greenhouse adapter is injected before state extraction", async () => {
-  const { PAGE_RUNTIME_SCRIPT_FILES } = await import(
-    "../packages/page-runtime/src/manifest.js",
-  );
+  const { pageRuntimeScriptFilesFor } = await import("../packages/page-runtime/src/layers.js");
+  const PAGE_RUNTIME_SCRIPT_FILES = pageRuntimeScriptFilesFor(["greenhouse.application"]);
 
   const greenhouseIndex = PAGE_RUNTIME_SCRIPT_FILES.indexOf(
     "content-scripts/adapters/greenhouse.js",

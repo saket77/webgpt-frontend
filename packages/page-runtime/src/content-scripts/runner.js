@@ -7,6 +7,5 @@
 
   window.WebGPTRunner = {
     runActions: ns.actions.runActions,
-    runReplaySteps: ns.replayRunner.runReplaySteps,
   };
 })();

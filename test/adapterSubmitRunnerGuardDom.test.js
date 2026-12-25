@@ -57,7 +57,6 @@ test("generic targeted click and press cannot activate an adapter submit control
       },
     },
     trace: {
-      buildReplayTarget() { return null; },
       buildResolvedControlTrace() { return {}; },
       buildScrollTrace() { return {}; },
       buildExtractTrace() { return {}; },

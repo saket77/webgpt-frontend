@@ -1,39 +1,29 @@
 # `@webgpt-mundhada/page-runtime`
 
-This package is WebGPT's workflow-neutral page execution boundary. It publishes
-the shared extractor and runner once, plus one isolated artifact for every site
-adapter in the canonical runtime. A host can load zero, one, or several
-adapters without adopting a job, procurement, document, or other workflow.
+## Reviewed tools
 
-The package keeps four kinds of artifact:
+Chrome and Browserbase share the browser session, host-stage interpreter and
+CDP driver. A reviewed tool includes source and a manifest with its scope,
+input schema, stages, effects and checks. The host verifies the exact artifact
+and document before invoking it, then reads the declared effects independently.
 
-1. optional `assets/webmcp.js`
-2. `assets/runtime-prelude.js`
-3. zero or more selected `assets/adapters/*.js`
-4. `assets/runtime-tail.js`
+A new tool exports an async `runStage({ page, input, workflow })` function.
+The host interprets a limited JavaScript subset with declared page operations.
+See [host-stage.js](src/host-stage.js) and [the staged tests](test/host-stage.test.mjs).
+A blocked write requires recovery or new evidence before another dispatch.
 
-Adapters are always returned in canonical runtime order, regardless of caller
-input. The existing extension and Browserbase hosts continue to use
-`PAGE_RUNTIME_SCRIPT_FILES` from the package root for their 30-source aggregate.
-The `/node` export supplies the full selective catalog for Node hosts.
-`PAGE_RUNTIME_IDENTITY_VERSION` identifies the compatible injected browser
-layers. The package release can change independently when those bytes stay the
-same.
-The extension appends its Chrome-only `content-scripts/agent.js` bridge from an
-extension-owned inventory; that bridge is not part of this package.
+The Chrome and Browserbase identity is derived from the ordered generic
+prelude and tail in [layers.js](src/layers.js). It contains no preselected
+site scripts. The version and source digest are part of the approval boundary.
+An older artifact with a different runtime identity needs a new review.
 
-The archive contains the complete adapter catalog and canonical `src/` tree as
-well as the integrity-checked `dist/` artifacts. Selection happens when a host
-calls the reader: only the requested adapter layers are returned for injection.
-This is selective composition, not a separate package or archive per workflow.
+## Optional page-local adapters
 
-There is no application-runtime or application-layers API. Names such as
-`ashby.application` and `greenhouse.application` identify page adapters; job
-workflow routing, profile binding, action confirmation, and compatibility tool
-aliases belong to consumers outside this package. Application connector tools
-accept exact caller-provided values keyed by live fields and leave omitted
-fields unchanged; they do not infer answers from profile, work-authorization,
-EEOC, résumé, job-description, or workflow policy.
+The Node API also exports separately selectable page adapters and an optional
+WebMCP layer. The package contains their source and integrity-checked assets.
+Consumers choose adapters by ID. The shared registry loads before selected
+adapters, followed by extraction and execution. Read the
+[adapter guide](docs/site-adapter-authoring.md) for compatibility details.
 
 An adapter may optionally self-declare `provides`, a static map whose keys are
 semantic capability IDs and whose values are adapter-private operation names:
@@ -90,7 +80,7 @@ import { readPageRuntime } from "@webgpt-mundhada/page-runtime/node";
 const runtime = await readPageRuntime({
   adapterIds: [
     "greenhouse.application",
-    "eprocure.latest_active_tenders",
+    "ashby.application",
   ],
   expectedRuntimeAbi: PAGE_RUNTIME_ABI,
   includeWebMcp: false,

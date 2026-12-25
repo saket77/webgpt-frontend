@@ -11,8 +11,6 @@ import { createCloudRunHttpHandler } from "../apps/webgpt-cloud-service/src/http
 import { createCloudRunQueue } from "../apps/webgpt-cloud-service/src/queue.js";
 import { createRoutineScheduler } from "../apps/webgpt-cloud-service/src/routineScheduler.js";
 import { createNotificationDispatcher } from "../apps/webgpt-cloud-service/src/notificationDispatcher.js";
-import { runIpoGmpDailyDeterministic } from "../apps/webgpt-cloud-service/src/deterministic/ipoGmpDaily.js";
-import { runEprocureHospitalDailyDeterministic } from "../apps/webgpt-cloud-service/src/deterministic/eprocureHospitalDaily.js";
 import {
   CloudRunStore,
   rowToCloudRun,
@@ -69,74 +67,6 @@ function createRoutinePayload(overrides = {}) {
     notification: null,
     ...overrides,
   };
-}
-
-function investorGainRow(overrides = {}) {
-  return {
-    Name: '<a href="/gmp/kratikal-tech-ipo/2096/" title="Kratikal Tech" target="_parent">Kratikal Tech</a> <span class="badge rounded-pill bg-secondary d-inline ms-2">IPO</span><span class="badge rounded-pill bg-success d-inline ms-2">O</span>',
-    GMP: "&#8377;<b>70</b> (51.85%)<br><small><b>13 ↓ / 75 ↑</b></small>",
-    Sub: "220.71x",
-    "Price (₹)": "135",
-    "IPO Size": "₹100.00 cr",
-    Lot: "1000",
-    Open: "30-Jun",
-    Close: "2-Jul",
-    "BoA Dt": "3-Jul",
-    Listing: "7-Jul",
-    "Updated-On": "<small><b>6-Jul 19:30</b></small>",
-    "~id": 2096,
-    "~urlrewrite_folder_name": "/gmp/kratikal-tech-ipo/2096/",
-    "~IPO_Category": "IPO",
-    "~gmp_percent_calc": "51.85",
-    "~ipo_name": "Kratikal Tech",
-    ...overrides,
-  };
-}
-
-function eprocureRowHtml({
-  serial = "1.",
-  published = "11-Jul-2026 01:00 PM",
-  closing = "01-Aug-2026 05:00 PM",
-  opening = "03-Aug-2026 03:00 PM",
-  title = "Tender for Hospital equipment",
-  referenceNo = "24/Hospital/2026",
-  tenderId = "2026_IMSR_917008_1",
-  organisation = "All India Institute of Medical Sciences||Hospital Stores",
-  detailSp = "Sabc",
-} = {}) {
-  return `
-    <tr class="even" id="informal">
-      <td align="left">${serial}</td>
-      <td align="left">${published}</td>
-      <td align="left">${closing}</td>
-      <td align="left">${opening}</td>
-      <td align="left"><a href="/eprocure/app?component=%24DirectLink&amp;page=FrontEndLatestActiveTendersOrgwise&amp;service=direct&amp;session=T&amp;sp=${detailSp}">[${title}]</a><br />&nbsp;[${referenceNo}][${tenderId}]</td>
-      <td align="left">${organisation}</td>
-    </tr>
-  `;
-}
-
-function eprocurePageHtml({ rows = [], nextPage = "" } = {}) {
-  return `
-    <form id="LatestActiveTenders">
-      <table id="table" class="list_table">
-        <tr class="list_header">
-          <td>S.No</td>
-          <td>e-Published Date</td>
-          <td>Bid Submission Closing Date</td>
-          <td>Tender Opening Date</td>
-          <td>Title and Ref.No./Tender ID</td>
-          <td>Organisation Chain</td>
-        </tr>
-        ${rows.join("\n")}
-        <tr class="list_footer">
-          <td colspan="6">
-            ${nextPage ? `<a id="linkFwd" href="${nextPage}">&gt;</a>` : ""}
-          </td>
-        </tr>
-      </table>
-    </form>
-  `;
 }
 
 async function waitFor(predicate, { timeoutMs = 1000 } = {}) {
@@ -279,7 +209,6 @@ test("cloud run request validation accepts only v0 mode and execution", () => {
   assert.equal(valid.ok, true);
   assert.equal(valid.value.mode, "webgpt");
   assert.equal(valid.value.execution, "browserbase");
-  assert.equal(valid.value.autoConfirm, true);
 });
 
 test("cloud run store persists lifecycle state and recovers interrupted runs", () => {
@@ -291,7 +220,6 @@ test("cloud run store persists lifecycle state and recovers interrupted runs", (
       mode: "webgpt",
       execution: "browserbase",
       timeoutMs: 1000,
-      autoConfirm: true,
     });
 
     assert.equal(queued.status, "queued");
@@ -329,7 +257,6 @@ test("cloud run store persists lifecycle state and recovers interrupted runs", (
       mode: "webgpt",
       execution: "browserbase",
       timeoutMs: 1000,
-      autoConfirm: true,
     });
     store.markRunning(interrupted.id);
 
@@ -438,7 +365,6 @@ test("cloud run queue executes jobs serially and preserves session URLs on throw
         mode: "webgpt",
         execution: "browserbase",
         timeoutMs: 1000,
-        autoConfirm: true,
       },
       { createdAt: "2026-01-01T00:00:00.000Z" },
     );
@@ -449,7 +375,6 @@ test("cloud run queue executes jobs serially and preserves session URLs on throw
         mode: "webgpt",
         execution: "browserbase",
         timeoutMs: 1000,
-        autoConfirm: true,
       },
       { createdAt: "2026-01-01T00:00:01.000Z" },
     );
@@ -458,7 +383,7 @@ test("cloud run queue executes jobs serially and preserves session URLs on throw
       store,
       runner,
       config: {
-        backend: "http://localhost:3000",
+        plannerRoot: "/test/backend",
         logsDir: "",
         projectId: "project_123",
         timeoutMs: 120000,
@@ -468,6 +393,7 @@ test("cloud run queue executes jobs serially and preserves session URLs on throw
 
     queue.start();
     await waitFor(() => calls.length === 1);
+    assert.equal(calls[0].plannerRoot, "/test/backend");
     assert.equal(rowToCloudRun(store.getRun(first.id)).status, "running");
     assert.equal(rowToCloudRun(store.getRun(second.id)).status, "queued");
     assert.equal(
@@ -509,314 +435,22 @@ test("cloud run queue executes jobs serially and preserves session URLs on throw
   }
 });
 
-test("IPO deterministic workflow reads InvestorGain API rows and applies mom's thresholds", async () => {
-  const requestedUrls = [];
-  const fetchImpl = async (url) => {
-    requestedUrls.push(url);
-    return {
-      ok: true,
-      status: 200,
-      async json() {
-        return {
-          reportTableData: [
-            investorGainRow(),
-            investorGainRow({
-              "~id": 1596,
-              "~ipo_name": "IC Electricals",
-              Name: '<a href="/gmp/ic-electricals-ipo/1596/">IC Electricals</a> <span class="badge rounded-pill bg-secondary d-inline ms-2">IPO</span><span class="badge rounded-pill bg-success d-inline ms-2">O</span>',
-              GMP: "&#8377;<b>42</b> (42.42%)",
-              "~gmp_percent_calc": "42.42",
-              Sub: "67.42x",
-            }),
-            investorGainRow({
-              "~id": 3000,
-              "~ipo_name": "Closed Winner",
-              Name: '<a href="/gmp/closed-winner-ipo/3000/">Closed Winner</a> <span class="badge rounded-pill bg-secondary d-inline ms-2">IPO</span><span class="badge rounded-pill bg-primary d-inline ms-2">C</span>',
-            }),
-            investorGainRow({
-              "~id": 4000,
-              "~IPO_Category": "SME",
-              "~ipo_name": "SME Winner",
-              Name: '<a href="/gmp/sme-winner-ipo/4000/">SME Winner</a> <span class="badge rounded-pill bg-secondary d-inline ms-2">SME</span><span class="badge rounded-pill bg-success d-inline ms-2">O</span>',
-            }),
-          ],
-          totalPages: 1,
-        };
-      },
-    };
-  };
-
-  const result = await runIpoGmpDailyDeterministic({
-    fetchImpl,
-    now: new Date("2026-07-06T09:00:00.000Z"),
-  });
-
-  assert.equal(result.ok, true);
-  assert.match(requestedUrls[0], /\/data-read\/331\/1\/7\/2026\/2026-27\/0\/ipo/);
-  assert.equal(result.finalResult.totalRowsRead, 4);
-  assert.equal(result.finalResult.matchedRows, 1);
-  assert.equal(result.finalResult.rows[0].name, "Kratikal Tech");
-  assert.equal(result.finalResult.rows[0].subscription, "220.71x");
-  assert.equal(result.finalResult.rows[0].gmpPercent, "51.85%");
-  assert.match(result.summary, /Found 1 open Mainboard IPO/);
-});
-
-test("eProcure deterministic workflow paginates until older date and matches Hospital tenders", async () => {
-  const requested = [];
-  const page1 = eprocurePageHtml({
-    rows: [
-      eprocureRowHtml({
-        title: "Tender for Procurement of Hand Instruments",
-        referenceNo: "24/Neurosurgery/ Hand instruments / 888/ 2026-RISH (ADMN)",
-        tenderId: "2026_IMSR_917008_1",
-        organisation:
-          "All India Institute of Medical Sciences-Rishikesh||Hospital - AIIMS Rishikesh||Hospital Stores - AIIMS Rishikesh",
-      }),
-      eprocureRowHtml({
-        serial: "2.",
-        title: "Water proofing treatment",
-        referenceNo: "09/NIT/2026",
-        tenderId: "2026_BSF_917016_1",
-        organisation: "DG,BSF",
-        detailSp: "Sdef",
-      }),
-    ],
-    nextPage:
-      "/eprocure/app?component=%24TablePages.linkFwd&page=FrontEndLatestActiveTendersOrgwise&service=direct&session=T&sp=AFrontEndLatestActiveTendersOrgwise%2Ctable&sp=2",
-  });
-  const page2 = eprocurePageHtml({
-    rows: [
-      eprocureRowHtml({
-        serial: "3.",
-        published: "10-Jul-2026 05:00 PM",
-        title: "Older Hospital tender",
-        referenceNo: "old-ref",
-        tenderId: "2026_OLD_1_1",
-        organisation: "Older Hospital",
-        detailSp: "Sold",
-      }),
-    ],
-  });
-
-  const fetchImpl = async (url, request = {}) => {
-    requested.push({ url, request });
-    return {
-      ok: true,
-      status: 200,
-      headers: {
-        getSetCookie() {
-          return requested.length === 1 ? ["JSESSIONID=session-123; Path=/eprocure"] : [];
-        },
-      },
-      async text() {
-        return requested.length === 1 ? page1 : page2;
-      },
-    };
-  };
-
-  const result = await runEprocureHospitalDailyDeterministic({
-    fetchImpl,
-    now: new Date("2026-07-11T12:00:00.000Z"),
-  });
-
-  assert.equal(result.ok, true);
-  assert.equal(requested.length, 2);
-  assert.match(requested[1].request.headers.Cookie, /JSESSIONID=session-123/);
-  assert.equal(result.finalResult.pagesRead, 2);
-  assert.equal(result.finalResult.totalRowsRead, 3);
-  assert.equal(result.finalResult.matchedRows, 1);
-  assert.equal(result.finalResult.rows[0].kind, "eprocure_tender");
-  assert.equal(result.finalResult.rows[0].tenderId, "2026_IMSR_917008_1");
-  assert.match(result.summary, /Found 1 eProcure tender/);
-});
-
-test("cloud run queue completes IPO supported workflow deterministically before Browserbase", async () => {
+test("retired workflows cannot open a browser from persisted routines or queued runs", async () => {
   const { store, cleanup } = createTempStore();
-  let browserbaseCalls = 0;
-
+  const workflow = { ...createRoutinePayload().workflow, type: "supported_workflow", templateId: "retired" };
+  let calls = 0;
+  const queue = createCloudRunQueue({ store, config: {}, runner() { calls++; } });
   try {
-    const run = store.createRun({
-      type: "supported_workflow",
-      templateId: "ipo_gmp_daily",
-      strategy: "deterministic_then_browserbase",
-      url: "https://www.investorgain.com/report/ipo-gmp-live/331/ipo/",
-      goal: "Find IPO candidates",
-      mode: "webgpt",
-      execution: "browserbase",
-      timeoutMs: 1000,
-      autoConfirm: true,
-      filters: {
-        minGmpPercent: 50,
-        minSubscriptionTimes: 10,
-      },
-    });
-
-    const queue = createCloudRunQueue({
-      store,
-      runner: async () => {
-        browserbaseCalls += 1;
-        return { ok: true, summary: "browserbase fallback" };
-      },
-      config: {
-        backend: "http://localhost:3000",
-        logsDir: "",
-        projectId: "project_123",
-        timeoutMs: 120000,
-      },
-      deterministicRunners: {
-        ipo_gmp_daily: async () => ({
-          ok: true,
-          summary: "deterministic done",
-          finalResult: {
-            summary: "deterministic done",
-            matchedRows: 1,
-            totalRowsRead: 3,
-            rows: [{ name: "Kratikal Tech", subscription: "220.71x" }],
-          },
-        }),
-      },
-      logStream: { write() {} },
-    });
-
+    const routine = store.createRoutine(createRoutinePayload({ workflow, nextRunAt: "2026-01-01T00:00:00Z" }));
+    assert.deepEqual(store.listDueRoutines("2026-01-02T00:00:00Z"), []);
+    assert.throws(() => store.triggerRoutine(routine.id), { statusCode: 409 });
+    const run = store.createRun(workflow);
     queue.start();
-    await waitFor(() => rowToCloudRun(store.getRun(run.id)).status === "completed");
-
-    const completed = store.getRunForApi(run.id);
-    assert.equal(browserbaseCalls, 0);
-    assert.equal(completed.summary, "deterministic done");
-    assert.equal(completed.finalResult.rows[0].name, "Kratikal Tech");
-    assert.equal(
-      completed.progress.events.some((event) => event.kind === "deterministic_completed"),
-      true,
-    );
-    queue.close();
+    await waitFor(() => store.getRun(run.id).status === "failed");
+    assert.match(store.getRunForApi(run.id).error.message, /Unsupported saved workflow/);
+    assert.equal(calls, 0);
   } finally {
-    cleanup();
-  }
-});
-
-test("cloud run queue treats eProcure no-match deterministic result as completed", async () => {
-  const { store, cleanup } = createTempStore();
-  let browserbaseCalls = 0;
-
-  try {
-    const run = store.createRun({
-      type: "supported_workflow",
-      templateId: "eprocure_hospital_daily",
-      strategy: "deterministic_then_browserbase",
-      url: "https://eprocure.gov.in/eprocure/app?page=FrontEndLatestActiveTendersOrgwise&service=page&org=",
-      goal: "Find Hospital tenders",
-      mode: "webgpt",
-      execution: "browserbase",
-      timeoutMs: 1000,
-      autoConfirm: true,
-      filters: {
-        keyword: "Hospital",
-      },
-    });
-
-    const queue = createCloudRunQueue({
-      store,
-      runner: async () => {
-        browserbaseCalls += 1;
-        return { ok: true, summary: "browserbase fallback" };
-      },
-      config: {
-        backend: "http://localhost:3000",
-        logsDir: "",
-        projectId: "project_123",
-        timeoutMs: 120000,
-      },
-      deterministicRunners: {
-        eprocure_hospital_daily: async () => ({
-          ok: true,
-          summary: "No eProcure tenders published today matched keyword Hospital.",
-          finalResult: {
-            summary: "No eProcure tenders published today matched keyword Hospital.",
-            matchedRows: 0,
-            totalRowsRead: 40,
-            rows: [],
-          },
-        }),
-      },
-      logStream: { write() {} },
-    });
-
-    queue.start();
-    await waitFor(() => rowToCloudRun(store.getRun(run.id)).status === "completed");
-
-    const completed = store.getRunForApi(run.id);
-    assert.equal(browserbaseCalls, 0);
-    assert.equal(completed.finalResult.matchedRows, 0);
-    assert.equal(
-      completed.progress.events.some((event) => event.kind === "deterministic_completed"),
-      true,
-    );
     queue.close();
-  } finally {
-    cleanup();
-  }
-});
-
-test("cloud run queue falls back to Browserbase when IPO deterministic workflow fails", async () => {
-  const { store, cleanup } = createTempStore();
-  let browserbaseCalls = 0;
-
-  try {
-    const run = store.createRun({
-      type: "supported_workflow",
-      templateId: "ipo_gmp_daily",
-      strategy: "deterministic_then_browserbase",
-      url: "https://www.investorgain.com/report/ipo-gmp-live/331/ipo/",
-      goal: "Find IPO candidates",
-      mode: "webgpt",
-      execution: "browserbase",
-      timeoutMs: 1000,
-      autoConfirm: true,
-    });
-
-    const queue = createCloudRunQueue({
-      store,
-      runner: async () => {
-        browserbaseCalls += 1;
-        return {
-          ok: true,
-          summary: "browserbase fallback",
-          finalResult: { summary: "browserbase fallback" },
-        };
-      },
-      config: {
-        backend: "http://localhost:3000",
-        logsDir: "",
-        projectId: "project_123",
-        timeoutMs: 120000,
-      },
-      deterministicRunners: {
-        ipo_gmp_daily: async () => {
-          throw new Error("API unavailable");
-        },
-      },
-      logStream: { write() {} },
-    });
-
-    queue.start();
-    await waitFor(() => rowToCloudRun(store.getRun(run.id)).status === "completed");
-
-    const completed = store.getRunForApi(run.id);
-    assert.equal(browserbaseCalls, 1);
-    assert.equal(completed.summary, "browserbase fallback");
-    assert.equal(
-      completed.progress.events.some(
-        (event) => event.kind === "deterministic_failed_browserbase_fallback",
-      ),
-      true,
-    );
-    assert.equal(
-      completed.progress.events.some((event) => event.kind === "browserbase_starting"),
-      true,
-    );
-    queue.close();
-  } finally {
     cleanup();
   }
 });
@@ -925,7 +559,7 @@ test("cloud run HTTP API supports auth, creation, lookup, and validation errors"
   }
 });
 
-test("routine API exposes templates and creates routines from templates or custom workflows", async () => {
+test("routine API accepts a custom cloud workflow and rejects old templates", async () => {
   const { store, cleanup } = createTempStore();
   const queue = { enqueue() {} };
   const handler = createCloudRunHttpHandler({
@@ -935,72 +569,13 @@ test("routine API exposes templates and creates routines from templates or custo
   });
 
   try {
-    const templates = await invokeJson(handler, {
-      pathname: "/routine-templates",
-      token: "secret",
-    });
-    assert.equal(templates.statusCode, 200);
-    assert.equal(templates.body.templates[0].id, "ipo_gmp_daily");
-    assert.equal(
-      templates.body.templates.some((template) => template.id === "eprocure_hospital_daily"),
-      true,
-    );
-
-    const fromTemplate = await invokeJson(handler, {
+    const retired = await invokeJson(handler, {
       method: "POST",
       pathname: "/routines",
       token: "secret",
-      body: {
-        templateId: "ipo_gmp_daily",
-        name: "Mom IPO tracker",
-        schedule: {
-          type: "daily",
-          time: "09:00",
-          timezone: "Asia/Kolkata",
-        },
-        notification: {
-          type: "email",
-          to: ["mom@example.com"],
-        },
-      },
+      body: { templateId: "retired" },
     });
-    assert.equal(fromTemplate.statusCode, 201);
-    assert.equal(fromTemplate.body.routine.templateId, "ipo_gmp_daily");
-    assert.equal(fromTemplate.body.routine.workflow.type, "supported_workflow");
-    assert.equal(
-      fromTemplate.body.routine.workflow.strategy,
-      "deterministic_then_browserbase",
-    );
-    assert.equal(fromTemplate.body.routine.workflow.execution, "browserbase");
-    assert.equal(fromTemplate.body.routine.workflow.filters.minGmpPercent, 50);
-    assert.equal(fromTemplate.body.routine.notification.to[0], "mom@example.com");
-    assert.ok(fromTemplate.body.routine.nextRunAt);
-
-    const dadTenderRoutine = await invokeJson(handler, {
-      method: "POST",
-      pathname: "/routines",
-      token: "secret",
-      body: {
-        templateId: "eprocure_hospital_daily",
-        name: "Dad's tender tracker routine",
-        schedule: {
-          type: "daily",
-          time: "17:00",
-          timezone: "Asia/Kolkata",
-        },
-        notification: {
-          type: "email",
-          to: ["dad@example.com"],
-        },
-      },
-    });
-    assert.equal(dadTenderRoutine.statusCode, 201);
-    assert.equal(dadTenderRoutine.body.routine.templateId, "eprocure_hospital_daily");
-    assert.equal(dadTenderRoutine.body.routine.workflow.strategy, "deterministic_then_browserbase");
-    assert.match(dadTenderRoutine.body.routine.workflow.url, /FrontEndLatestActiveTendersOrgwise/);
-    assert.match(dadTenderRoutine.body.routine.workflow.goal, /Hospital/);
-    assert.equal(dadTenderRoutine.body.routine.workflow.filters.keyword, "Hospital");
-    assert.equal(dadTenderRoutine.body.routine.schedule.time, "17:00");
+    assert.equal(retired.statusCode, 400);
 
     const custom = await invokeJson(handler, {
       method: "POST",
@@ -1187,17 +762,8 @@ test("notification dispatcher waits for running runs and sends console email aft
 
     store.markCompleted(triggered.cloudRun.id, {
       ok: true,
-      summary: "IPO summary",
-      finalResult: {
-        rows: [
-          {
-            name: "Kratikal Tech",
-            subscription: "220.71x",
-            gmp: "₹70",
-            gmpPercent: "51.85%",
-          },
-        ],
-      },
+      summary: "Page summary",
+      finalResult: { title: "Test <record>" },
       plannerRunId: "planner_123",
       eventLogPath: "/tmp/events.jsonl",
     });
@@ -1205,11 +771,11 @@ test("notification dispatcher waits for running runs and sends console email aft
     await dispatcher.tick();
     assert.equal(sent.length, 1);
     assert.equal(sent[0].to[0], "mom@example.com");
-    assert.match(sent[0].bodyText, /IPO summary/);
-    assert.match(sent[0].bodyText, /Rows:/);
-    assert.match(sent[0].bodyText, /Kratikal Tech/);
-    assert.match(sent[0].html, /IPO summary/);
-    assert.match(sent[0].html, /<table/);
+    assert.match(sent[0].bodyText, /Page summary/);
+    assert.match(sent[0].bodyText, /Final result:/);
+    assert.match(sent[0].bodyText, /Test <record>/);
+    assert.match(sent[0].html, /Page summary/);
+    assert.match(sent[0].html, /Test &lt;record&gt;/);
     assert.equal(store.listPendingNotifications().length, 0);
     assert.equal(
       store
@@ -1217,72 +783,6 @@ test("notification dispatcher waits for running runs and sends console email aft
         .progress.events.some((event) => event.kind === "notification_sent"),
       true,
     );
-  } finally {
-    cleanup();
-  }
-});
-
-test("notification dispatcher formats eProcure tender rows", async () => {
-  const { store, cleanup } = createTempStore();
-  const sent = [];
-
-  try {
-    const routine = store.createRoutine(
-      createRoutinePayload({
-        name: "Dad's tender tracker routine",
-        workflow: {
-          type: "supported_workflow",
-          templateId: "eprocure_hospital_daily",
-          strategy: "deterministic_then_browserbase",
-          url: "https://eprocure.gov.in/eprocure/app?page=FrontEndLatestActiveTendersOrgwise&service=page&org=",
-          goal: "Find Hospital tenders",
-          mode: "webgpt",
-          execution: "browserbase",
-        },
-        notification: {
-          type: "email",
-          to: ["dad@example.com"],
-        },
-      }),
-    );
-    const triggered = store.triggerRoutine(routine.id);
-    store.markCompleted(triggered.cloudRun.id, {
-      ok: true,
-      summary: "Found 1 eProcure tender matching Hospital.",
-      finalResult: {
-        rows: [
-          {
-            kind: "eprocure_tender",
-            title: "Tender for Procurement of Hand Instruments",
-            tenderId: "2026_IMSR_917008_1",
-            referenceNo: "24/Neurosurgery/ Hand instruments / 888/ 2026-RISH (ADMN)",
-            organisationChain:
-              "All India Institute of Medical Sciences-Rishikesh||Hospital Stores",
-            published: "11-Jul-2026 01:00 PM",
-            closing: "01-Aug-2026 05:00 PM",
-            opening: "03-Aug-2026 03:00 PM",
-            detailUrl: "https://eprocure.gov.in/eprocure/app?component=%24DirectLink",
-          },
-        ],
-      },
-    });
-
-    const dispatcher = createNotificationDispatcher({
-      store,
-      config: { emailProvider: "console" },
-      sendEmail(email) {
-        sent.push(email);
-      },
-      logStream: { write() {} },
-    });
-    await dispatcher.tick();
-
-    assert.equal(sent.length, 1);
-    assert.match(sent[0].bodyText, /Tender ID: 2026_IMSR_917008_1/);
-    assert.match(sent[0].bodyText, /Reference: 24\/Neurosurgery/);
-    assert.match(sent[0].html, /Tender ID/);
-    assert.match(sent[0].html, /2026_IMSR_917008_1/);
-    assert.doesNotMatch(sent[0].html, /Subscription/);
   } finally {
     cleanup();
   }
@@ -1304,7 +804,7 @@ test("notification dispatcher sends email through mocked Gmail API", async () =>
     const triggered = store.triggerRoutine(routine.id);
     store.markCompleted(triggered.cloudRun.id, {
       ok: true,
-      summary: "IPO summary",
+      summary: "Page summary",
       finalResult: {},
     });
 
@@ -1365,7 +865,7 @@ test("notification dispatcher sends email through mocked Gmail API", async () =>
     assert.match(mime, /From: Saket Mundhada <saketmundhada7@gmail\.com>/);
     assert.match(mime, /To: mom@example\.com/);
     assert.match(mime, /Subject: \[WebGPT\] Test routine completed/);
-    assert.match(mime, /IPO summary/);
+    assert.match(mime, /Page summary/);
     assert.equal(store.listPendingNotifications().length, 0);
     assert.equal(
       store

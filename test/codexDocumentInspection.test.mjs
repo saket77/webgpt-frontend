@@ -3,7 +3,8 @@ import test from "node:test";
 import { JSDOM } from "jsdom";
 import { createCodexPageRuntime } from "../apps/extension-host/src/background/runtime/codexPageRuntime.js";
 
-function fixture(t, { failObservation = false, changeOnAccessibility = false, precedingControls = 0 } = {}) {
+function fixture(t, { failObservation = false, changeOnAccessibility = false, changeOnResolution = false,
+  precedingControls = 0 } = {}) {
   const url = "https://example.test/results?q=person#results";
   const selected = { tabId: 4, frameId: "primary-frame", documentId: "current-document" };
   const { window } = new JSDOM(`
@@ -21,10 +22,10 @@ function fixture(t, { failObservation = false, changeOnAccessibility = false, pr
   window.Element.prototype.getBoundingClientRect = () => rect;
   window.document.querySelector("#open-host").attachShadow({ mode: "open" }).innerHTML =
     '<div role="textbox" contenteditable="true" id="shadow-editor" aria-label="Shadow message">Private shadow draft</div>';
-  const controls = [
-    ...Array.from({ length: precedingControls }, (_, index) => ({ id: `other_${index}`, selector: `#other-${index}` })),
-    { id: "el_9", selector: "#editor" },
-  ];
+  if (precedingControls) {
+    const earlier = Array.from({ length: precedingControls }, (_, index) => `<button id="other-${index}">Earlier</button>`).join("");
+    window.document.body.insertAdjacentHTML("afterbegin", earlier);
+  }
   window.CSS = { escape: value => value.replace(/[^\w-]/gu, character => `\\${character}`) };
   window.TextEncoder = TextEncoder;
   Object.defineProperty(window.crypto, "subtle", { value: crypto.subtle });
@@ -37,8 +38,7 @@ function fixture(t, { failObservation = false, changeOnAccessibility = false, pr
     readAsset: () => {
       runtimeReads += 1;
       if (failObservation) throw new Error("Synthetic structured runtime failure");
-      return `globalThis.WebGPTExtractState = () => ({ controls: ${JSON.stringify(controls)}, connectorTools: [] });
-        globalThis.WebGPTContentAdapters = { getPrivateToolRoutes: () => ({}) };`;
+      return "void 0";
     },
     async sendCommand(target, method, params) {
       calls.push(method);
@@ -49,6 +49,9 @@ function fixture(t, { failObservation = false, changeOnAccessibility = false, pr
       }
       if (method === "Runtime.evaluate") {
         const output = await window.eval(params.expression);
+        if (changeOnResolution && params.expression.includes("function inspectVisibleDocument")) {
+          current = { ...current, url: "https://example.test/feed" };
+        }
         return { result: { value: output === undefined ? undefined : JSON.parse(JSON.stringify(output)) } };
       }
       if (method === "Accessibility.getFullAXTree") {
@@ -65,29 +68,74 @@ function fixture(t, { failObservation = false, changeOnAccessibility = false, pr
   return { runtime, selected, url, calls, document: window.document, runtimeReads: () => runtimeReads };
 }
 
-test("independent inspection sees the visible composer when structured extraction fails", async t => {
+test("an ambiguous action reads its scoped candidates once without exposing editable values", async t => {
+  const { runtime, selected, url, document, calls, runtimeReads } = fixture(t);
+  const shadowHosts = ["#open-host"];
+  const shadow = document.querySelector(shadowHosts[0]).shadowRoot;
+  const rows = Array.from({ length: 10 }, (_, i) => `<label id="row-${i}">
+    <input class="duplicate" aria-label="Editor" value="Private value" ${i === 0 ? "disabled" : ""}>
+  </label>`).join("");
+  shadow.innerHTML += rows;
+  const binding = { tabId: selected.tabId, documentId: selected.documentId, url };
+  const dispatch = selector => runtime.handle("interact_browser", {
+    binding, action: { type: "click", selector, shadowHosts },
+  });
+  const ambiguous = await dispatch(".duplicate");
+  assert.equal(ambiguous.execution.code, "BROWSER_INTERACTION_TARGET_AMBIGUOUS");
+  assert.equal(ambiguous.targetResolution.selectorMatchCount, 10);
+  assert.equal(ambiguous.targetResolution.truncated, true);
+  assert.equal(ambiguous.targetResolution.candidates.length, 7);
+  assert.ok(ambiguous.targetResolution.candidates.every(candidate =>
+    candidate.shadowHosts[0] === shadowHosts[0] && shadow.querySelectorAll(candidate.selector).length === 1));
+  assert.ok(!JSON.stringify(ambiguous).includes("Private value"));
+  assert.deepEqual(calls, ["Page.createIsolatedWorld", "Runtime.evaluate", "Runtime.evaluate"]);
+  assert.equal(runtimeReads(), 0);
+
+  const missing = await dispatch(".missing");
+  assert.equal(missing.execution.code, "BROWSER_INTERACTION_TARGET_MISSING");
+  assert.equal(missing.targetResolution, undefined);
+  const chosen = await dispatch(ambiguous.targetResolution.candidates[0].selector);
+  assert.equal(chosen.execution.ok, true);
+  assert.equal(chosen.targetResolution, undefined);
+  assert.equal(calls.filter(method => method === "Runtime.evaluate").length, 4);
+});
+
+test("an ambiguous action omits suggestions if the document changes during the scoped read", async t => {
+  const { runtime, selected, url, document, calls } = fixture(t, { changeOnResolution: true });
+  document.querySelector("main").insertAdjacentHTML("beforeend", "<button class=duplicate>Open</button><button class=duplicate>Open</button>");
+  const binding = { tabId: selected.tabId, documentId: selected.documentId, url };
+  const result = await runtime.handle("interact_browser", {
+    binding, action: { type: "click", selector: ".duplicate" },
+  });
+  assert.equal(result.execution.code, "BROWSER_INTERACTION_TARGET_AMBIGUOUS");
+  assert.equal(result.targetResolution, undefined);
+  assert.deepEqual(calls, ["Page.createIsolatedWorld", "Runtime.evaluate", "Runtime.evaluate"]);
+});
+
+test("independent inspection sees the visible composer without loading extraction", async t => {
   const { runtime, selected, url, calls, runtimeReads } = fixture(t, { failObservation: true });
-  await assert.rejects(runtime.handle("observe", { teaching: true }), /Synthetic structured runtime failure/u);
-  const before = runtimeReads();
+  await assert.rejects(runtime.handle("observe", { teaching: true }), /Unsupported Chrome host operation/u);
   const inspected = await runtime.handle("inspect_document", { query: "Message", accessibility: true });
-  assert.equal(runtimeReads(), before);
+  assert.equal(runtimeReads(), 0);
   assert.deepEqual(inspected.binding, { tabId: selected.tabId, documentId: selected.documentId, url });
-  assert.equal(inspected.elements.length, 1);
-  assert.equal(inspected.elements[0].selector, "#editor");
-  assert.equal(inspected.elements[0].editable, true);
-  assert.equal(inspected.elements[0].targetId, undefined);
   assert.deepEqual(inspected.accessibility, [{ role: "textbox", name: "Message", disabled: false, editable: true }]);
+  assert.equal(inspected.elements, undefined);
+  assert.deepEqual(calls, ["Accessibility.getFullAXTree"]);
   assert.ok(!JSON.stringify(inspected).includes("Private draft"));
+  const dom = await runtime.handle("inspect_document", { query: "Message" });
+  assert.equal(dom.elements.length, 1);
+  assert.equal(dom.elements[0].selector, "#editor");
+  assert.equal(dom.elements[0].editable, true);
+  assert.equal(dom.elements[0].targetId, undefined);
+  assert.equal(dom.accessibility, undefined);
   assert.deepEqual((await runtime.handle("inspect_document", { selector: "#password" })).elements, []);
-  assert.ok(calls.includes("Accessibility.getFullAXTree"));
 });
 
 test("selector inspection finds a current target beyond the first 500 controls", async t => {
-  const { runtime } = fixture(t, { precedingControls: 600 });
-  const fresh = await runtime.handle("observe");
+  const { runtime, selected, url } = fixture(t, { precedingControls: 600 });
   const inspected = await runtime.handle("inspect_document", { selector: '#editor[role="textbox"]' });
-  assert.deepEqual(inspected.binding, fresh.binding);
-  assert.equal(inspected.elements[0].targetId, "el_9");
+  assert.deepEqual(inspected.binding, { tabId: selected.tabId, documentId: selected.documentId, url });
+  assert.equal(inspected.elements[0].targetId, undefined);
   assert.equal(inspected.uniqueSelector, '#editor[role="textbox"]');
   assert.equal(inspected.selectorMatchCount, 1);
   assert.equal((await runtime.handle("inspect_document", { selector: "#editor,#search" })).uniqueSelector, undefined);

@@ -10,28 +10,7 @@ export function getEmptySession(tabId) {
     attachedTabId: tabId,
     runId: "",
     running: false,
-    replayRunning: false,
-    awaitingNavigation: false,
-    stopRequested: false,
-    goal: "",
-    inputValues: {},
-    isTemplateRun: false,
-    templateRunId: "",
-    templateQueue: null,
-    userHint: "",
-    step: 0,
-    pausedReason: "",
-    pendingStep: null,
-    pendingNewTab: null,
-    pendingAccessCommand: null,
-    pendingAccessSurface: "",
-    artifactFileName: "",
     events: [],
-    lastKnownUrl: "",
-    surface: "browser_dom",
-    surfaceContexts: {},
-    movedToTabId: null,
-    movedFromTabId: null,
     finalResult: null,
   };
 }
@@ -82,26 +61,4 @@ export async function saveSession(tabId, session) {
 export async function replaceSession(tabId, session) {
   sessions.set(tabKey(tabId), session);
   await persistSessions();
-}
-
-export async function moveSession(fromTabId, toTabId, nextSession) {
-  const fromStub = getEmptySession(fromTabId);
-  fromStub.movedToTabId = toTabId;
-
-  const targetSession = {
-    ...nextSession,
-    tabId: toTabId,
-    attachedTabId: toTabId,
-    movedToTabId: null,
-  };
-
-  sessions.set(tabKey(fromTabId), fromStub);
-  sessions.set(tabKey(toTabId), targetSession);
-
-  await persistSessions();
-}
-
-export async function getSessionIfExists(tabId) {
-  await ensureHydrated();
-  return sessions.get(tabKey(tabId)) || null;
 }

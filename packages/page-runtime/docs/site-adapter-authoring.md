@@ -1,22 +1,15 @@
-# Site Adapter Authoring Guide
+# Optional page adapters
 
-Site adapters let WebGPT add site-specific semantics while keeping the runner and planner contract generic.
+This guide covers the optional page-local adapters exported by the Node package.
+Chrome and Browserbase load approved tools on demand. New Pomerado tools use
+the reviewed `runStage({page, input, workflow})` format described in the
+[package README](../README.md). Adding a script to the package catalog does
+not grant it access to the selected browser.
 
-There are two adapter styles:
-
-- **State-only adapters** read the page, enrich extracted state, and map site concepts back to normal WebGPT control IDs.
-- **Connector-enabled adapters** do the same state enrichment and also expose narrowly scoped DOM-backed tools through `provideTools()` plus a local `WebGPTConnectorTools` executor.
-
-State-only adapters are still the default. Connector tools are for page operations where the adapter already understands the live DOM and a single planner action should perform a bounded multi-step interaction, such as opening a custom select, choosing the matching option, or filling a known set of document placeholders.
-
-Before adding a connector, check whether the website already exposes the same capability through WebMCP. Native WebMCP tools are website-owned, discovered automatically, and should normally be preferred over duplicating that operation in `WebGPTConnectorTools`. Use a connector as an intentional compatibility path when WebMCP is unavailable or when the required behavior is genuinely WebGPT-specific. See [WebMCP integration](https://github.com/saket77/webgpt-frontend/blob/develop/docs/webmcp.md).
-
-Adapters live in `@webgpt-mundhada/page-runtime`. Pure page-runtime adapters are shared by both current hosts:
-
-- the Chrome extension host injects page-runtime through Chrome scripting APIs
-- the Browserbase host injects the same page-runtime scripts through Playwright frame evaluation
-
-This means a Dotloop, Greenhouse, or eProcure adapter added under `packages/page-runtime/src/content-scripts/adapters/` is available to both hosts as long as it is pure page JavaScript. Do not use unguarded `chrome.*` in page-runtime files. Chrome-specific bridge behavior belongs in `apps/extension-host/src/content-scripts/agent.js`.
+A state-only adapter annotates extracted controls. A connector-enabled adapter
+also exposes bounded DOM operations through `provideTools()` and a local
+`WebGPTConnectorTools` executor. Keep host APIs such as `chrome.*` outside the
+shared page code.
 
 ## Mental Model
 
@@ -31,8 +24,6 @@ The frontend loop stays generic:
 7. The frontend runner executes normal actions directly, or dispatches connector actions to the registered content-script executor.
 
 Adapters make page state easier to understand. Connector-enabled adapters can also make one page-local operation easier to execute, but they should still reuse the same page model and selectors used for state enrichment.
-
-If a workflow needs a different state model, auth flow, API executor, or durable non-DOM command vocabulary, use a runtime surface instead. See the [runtime authoring guide](https://github.com/saket77/webgpt-frontend/blob/develop/docs/runtime-authoring.md).
 
 ### Workflow-policy boundary
 
@@ -51,33 +42,12 @@ Use this checklist when turning a state-only site adapter into a connector-enabl
 7. Filter planner noise from generic `visibleTextSummary` or generic groups when the adapter replaces it with compact actionable facts.
 8. Add source tests that pin injection order, tool schemas, executor registration, exact-value behavior, factual sensitive-field classification, and state-delta verification keys.
 
-## Current Files
+## Source files
 
-Adapter code lives in:
-
-```text
-packages/page-runtime/src/content-scripts/
-  connectorTools.js
-  adapters/
-    registry.js
-    canvasQuiz.js
-    greenhouse.js
-    dotloop.js
-```
-
-Adapter scripts are injected before `content-scripts/extractState.js` by the active host using the canonical page-runtime manifest:
-
-```text
-packages/page-runtime/src/layers.js
-apps/extension-host/src/background/runtime/browser.js
-apps/browserbase-host/src/browserbaseRuntime.js
-```
-
-The generic extractor calls the registry from:
-
-```text
-packages/page-runtime/src/content-scripts/extractState.js
-```
+Place optional adapters under `src/content-scripts/adapters/`. Register their
+source paths in `src/layers.js` and candidate metadata in `src/catalog.js`.
+Consumers select adapters by ID. Each selected script runs after the registry
+and before `src/content-scripts/extractState.js`.
 
 ## Adapter Contract
 
@@ -140,9 +110,7 @@ Registration validates and freezes the map. The in-page registry's
 must choose an adapter from URL evidence, inject it, and verify the adapter is
 active before reading the map. Capabilities must never influence that choice.
 The map is not added to extracted state or `connectorTools`, so it does not
-change planner-visible schemas. Classical extension and Browserbase behavior
-remains unchanged unless a host explicitly consumes this metadata after the
-active match.
+change planner-visible schemas.
 
 ### `match({ url, document })`
 
@@ -432,41 +400,11 @@ Good mapping strategies, strongest to weakest:
 
 If a state-only target cannot be mapped to a generic control, include it as a non-executable page fact only. Connector-enabled adapters can also expose non-control work through a connector tool, but the tool must still be tied to a clear page state such as an active modal, field group, or editor page.
 
-## Canvas Quiz Adapter
+## Connector example
 
-`packages/page-runtime/src/content-scripts/adapters/canvasQuiz.js` is the first included adapter. It recognizes Canvas-like quiz pages and extracts:
-
-- quiz title and question status
-- current question metadata
-- answer targets for visible questions
-- navigation controls such as Previous, Next, and Submit
-- save or persistence status text when present
-
-It normalizes Canvas question types into planner-friendly kinds:
-
-```text
-matching_question          -> matching
-multiple_choice_question   -> single_choice
-true_false_question        -> true_false
-multiple_answers_question  -> multiple_answers
-short_answer_question      -> short_text
-essay_question             -> rich_text
-numerical_question         -> numeric
-```
-
-The Canvas adapter is state-only. It does not answer quiz questions. It only makes the page structure explicit so a compatible backend can plan against ordinary `fill`, `click`, and navigation commands.
-
-## Connector-Enabled Examples
-
-`packages/page-runtime/src/content-scripts/adapters/greenhouse.js` and `packages/page-runtime/src/content-scripts/adapters/dotloop.js` are connector-enabled adapters.
-
-Greenhouse exposes a batch application-field connector plus focused
-select/EEOC and manual-cover-letter connectors where the adapter already knows
-the field roots and React select behavior. Dotloop exposes tools for
-document-field filling and Add Person modal completion. In both cases, the
-connector tools reuse the same detection logic as `enhanceState()` so state,
-planning hints, execution, replay evidence, and action effects describe the
-same page concepts.
+`src/content-scripts/adapters/greenhouse.js` shares field discovery between
+state extraction and connector actions. Callers provide the exact values for
+the fields they choose to fill.
 
 ## Authoring Workflow
 
@@ -660,10 +598,7 @@ globalThis.WebGPTConnectorTools.register(
 Before opening a PR:
 
 - Run `node --check` on changed content-script files.
-- Build the extension with `npm run build`.
-- Run `npm run smoke:extension`.
-- For host-shared adapters, run `npm run smoke:cloud` and at least one relevant Browserbase dry-run or live bench when practical.
-- Load the extension unpacked in Chrome.
+- Run `npm run test:page-runtime` and `npm run test:page-runtime:tarball` from the workspace root.
 - Confirm the adapter only matches its intended page family.
 - Confirm `provides` uses bounded semantic IDs, maps only to adapter-private operation names, and remains absent from extracted state and connector schemas.
 - Confirm `siteAdapter.actionHintsByTargetId` keys are real generic control IDs.
@@ -672,7 +607,6 @@ Before opening a PR:
 - Confirm navigation or destructive controls are clearly marked.
 - For connector-enabled adapters, confirm tools only appear on ready page states.
 - For connector-enabled adapters, confirm executor results include committed/skipped/failed evidence as appropriate.
-- For connector-enabled adapters, confirm replay either reuses the connector executor or fails clearly when the page state is wrong.
 
 ## Common Pitfalls
 

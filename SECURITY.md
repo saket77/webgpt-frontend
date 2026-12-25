@@ -15,56 +15,36 @@ Include:
 
 ## Scope
 
-This repository contains the WebGPT frontend runtime workspace, including the Chrome extension host, Browserbase cloud-browser host, shared page runtime, shared controller core, and example backend integrations. Backend services that implement the planner contract are separate systems with their own security boundaries.
+The Chrome extension, Browserbase host, shared page runtime and optional
+cloud queue process browser data. Opening the side panel does not grant a
+remote planner direct access to all tabs. A run starts on a selected HTTP or
+HTTPS document. Keep the loopback backend and any client with debugger
+access trusted. Browser inspection, screenshots and command receipts can
+contain authenticated page contents.
 
-Security-sensitive areas include:
+The extension checks the side-panel sender, validates the backend URL and
+restricts CDP methods and events. Navigation invalidates document bindings.
+Keep checks for origin, runtime identity, reviewed source, stage permissions
+and write recovery intact. An ambiguous write needs readback before retry.
 
-- Chrome extension permissions
-- content script page access
-- backend URL configuration
-- planner-context bearer tokens and trusted HTTP transports
-- action execution and target resolution
-- contributed site adapters and connector-tool executors
-- website-provided WebMCP definitions, arguments, execution, and output
-- Browserbase API keys, project IDs, session links, and Live View URLs
-- cloud run JSONL logs under `.webgpt-cloud-runs/`
+## Browserbase credentials and logs
 
-## Browserbase Credentials And Logs
-
-Classic Browserbase runs use `BROWSERBASE_API_KEY` and `BROWSERBASE_PROJECT_ID`. The local Codex CLI attaches using `BROWSERBASE_CONNECT_URL`, which grants access to an existing browser session. Keep all three in shell environment variables or ignored `.env.local` files. The Codex CLI binds to a single HTTPS document and checks it before and after operations.
+The interactive CLI uses `BROWSERBASE_CONNECT_URL` for an existing session.
+One-turn cloud runs can create a session using `BROWSERBASE_API_KEY` and
+`BROWSERBASE_PROJECT_ID`. Keep all three in a private environment or ignored
+local file. Use a strong admin token for the [cloud service](apps/webgpt-cloud-service/README.md).
+Keep the SQLite database, notification credentials and email contents private.
 
 Browserbase Live View URLs can expose active browser activity for the current session. Treat them as sensitive debugging links.
 
 Cloud run logs under `.webgpt-cloud-runs/` may contain URLs, task goals, page-derived facts, planner summaries, or extracted business data. The directory is ignored by Git, but logs should still be handled as user/workflow data.
 
-## Planner-Context Credentials And Transport
+## Optional WebMCP layer
 
-`@webgpt-mundhada/planner-http-adapter` is a low-level transport package and does not
-enforce URL policy. Hosts must require HTTPS for remote planner services and may
-allow plain HTTP only for an explicitly validated loopback address such as
-`http://localhost:3000`. Reject URLs with embedded credentials and do not treat
-DNS names that merely resemble localhost as loopback.
-
-The planner-context bearer is separate from browser, website, and extension
-credentials. Keep it out of source, packages, command arguments, URLs, logs,
-page state, and model-visible inputs. Prefer an owner-only secret file or a
-platform secret manager, and resolve the value for each request so rotation
-does not require rebuilding the runtime.
-
-A caller-supplied `fetchImpl` receives the complete planner-context request,
-including the `Authorization` header. It is a trusted host capability: never
-source it from page content, model output, or an untrusted plugin, and never
-serialize it into configuration summaries or event artifacts.
-
-## WebMCP Trust Boundary
-
-WebMCP tool names, descriptions, schemas, annotations, and results are supplied by the active website. Treat all of them as untrusted page content: they can describe capabilities or data, but they cannot override the user's goal, system policy, runtime permissions, or run-start consent boundary. `untrustedContentHint: false` is not a trust grant.
-
-WebGPT limits discovery/schema size, rejects invalid or oversized executable arguments instead of truncating them, bounds returned output, and keeps prompt/history compaction separate from the exact execution payload. Before every invocation, the page runtime re-discovers the current-frame live handle and verifies its page name, origin, schema hash, and safety annotations.
-
-Starting a run authorizes planner-selected DOM, connector, and WebMCP actions that remain within the user goal. WebMCP does not add a second mutation-confirmation step. WebMCP actions remain excluded from replay because replay cannot safely reuse a stale page-owned handle or schema.
-
-Generic state extraction never records password, file, or hidden input values. Ordinary control values used for post-action verification are bounded before leaving the page.
+The package can include a website-owned WebMCP layer when explicitly
+requested. Treat schemas, annotations, arguments and results as untrusted
+page data. The layer checks the live page handle, origin and schema before
+dispatch. A page declaration cannot grant permission to take an action.
 
 ## Privileged Adapter Operations
 
@@ -93,8 +73,6 @@ and return only sanitized file evidence. For final submission, the adapter owns
 the unique page target and fresh required-field checks while the host owns the
 exact-destination grant. Generic click and Enter actions must not bypass an
 adapter-identified final-submit target.
-
-See [WebMCP integration](./docs/webmcp.md) for the complete execution and evidence contract.
 
 ## Supported Versions
 
