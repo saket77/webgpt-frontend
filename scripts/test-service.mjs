@@ -379,7 +379,7 @@ async function scenario(clientLabel) {
     await once(site, 'listening');
     const http = 'http://127.0.0.1:' + site.address().port;
     await cp(process.env.WEBGPT_TEST_EXTENSION_DIR || join(import.meta.dirname, '../apps/extension-host/dist-extension'), extension, { recursive: true });
-    await writeFile(join(extension, 'slot.js'), 'export const SLOT = "dev"; export const PORT = ' + service.port + ';\n');
+    await writeFile(join(extension, 'slot.js'), `export const SLOT = "dev"; export const PORT = ${service.port}; export const WS_ORIGIN = "ws://127.0.0.1:" + PORT;\n`);
     context = await chromium.launchPersistentContext(join(root, 'profile'), {
       channel: 'chromium', headless: true, executablePath: process.env.WEBGPT_TEST_CHROMIUM_EXECUTABLE,
       args: ['--disable-background-networking', '--disable-extensions-except=' + extension, '--load-extension=' + extension],

@@ -69,7 +69,11 @@ export default function App() {
                 }}>
                   <Stack>
                     <Text size="lg" fw={650}>Pair this Chrome profile</Text>
-                    <Text size="sm">Enter the 8-digit code shown by the local WebGPT installer or status command for {state.slot.toUpperCase()}.</Text>
+                    <Text size="sm" style={{ overflowWrap: "anywhere" }}>
+                      {state.slot === "hosted"
+                        ? <>Enter the 8-digit pairing code for <strong>{state.hostedHost}</strong>. This service will receive your chats and data from the tabs you share.</>
+                        : <>Enter the 8-digit code shown by the local WebGPT installer or status command for {state.slot.toUpperCase()}.</>}
+                    </Text>
                     <TextInput label="Pairing code" value={code} autoComplete="off" inputMode="numeric"
                       pattern="[0-9]{8}" maxLength={8} onChange={event => setCode(event.currentTarget.value.replace(/\D/g, ""))}/>
                     <Button radius="xl" type="submit" disabled={code.length !== 8}>Pair profile</Button>

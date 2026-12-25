@@ -137,7 +137,7 @@ try {
   http = 'http://127.0.0.1:' + port;
   ws = 'ws://127.0.0.1:' + port;
   await cp(join(import.meta.dirname, '../apps/extension-host/dist-extension'), extension, { recursive: true });
-  await writeFile(join(extension, 'slot.js'), 'export const SLOT = "dev"; export const PORT = ' + port + ';\n');
+  await writeFile(join(extension, 'slot.js'), `export const SLOT = "dev"; export const PORT = ${port}; export const WS_ORIGIN = "${ws}";\n`);
   context = await chromium.launchPersistentContext(join(root, 'profile'), {
     channel: 'chromium', headless: true, executablePath: process.env.WEBGPT_TEST_CHROMIUM_EXECUTABLE,
     args: ['--disable-background-networking', '--disable-extensions-except=' + extension, '--load-extension=' + extension],

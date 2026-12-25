@@ -1,7 +1,9 @@
 import { Connections } from './connections.js';
+import { loadIdentity } from './pairing.js';
 import { record, type Frame, type Session, type State, type Transcript } from './protocol.js';
-import { PORT, SLOT } from './slot.js';
+import { SLOT, WS_ORIGIN } from './slot.js';
 
+const hostedHost = SLOT === 'hosted' ? new URL(WS_ORIGIN).host : undefined;
 const logs = new Map<string, Transcript>();
 let sessions: Session[] = [];
 let socket: WebSocket | undefined;
@@ -14,13 +16,7 @@ let needsCode = false;
 
 // A worker restart reuses the profile. Never put the pairing token in a URL,
 // picker payload, panel state or content script.
-const identity = (async () => {
-  await chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
-  const { profile, token } = await chrome.storage.local.get(['profile', 'token']);
-  const id = profile || crypto.randomUUID();
-  if (!profile) await chrome.storage.local.set({ profile: id });
-  return { profile: id, token: token || '' };
-})();
+const identity = loadIdentity(chrome.storage.local, WS_ORIGIN);
 
 function logFor(id: string): Transcript {
   if (!logs.has(id)) logs.set(id, { messages: [], activities: [] });
@@ -28,7 +24,7 @@ function logFor(id: string): Transcript {
 }
 
 function snapshot(): State {
-  return { slot: SLOT, connection, error, sessions: sessions.map(session => ({
+  return { slot: SLOT, hostedHost, connection, error, sessions: sessions.map(session => ({
     ...session, ...logFor(session.sessionId), ...connections.describe(session.sessionId),
   })) };
 }
@@ -62,16 +58,14 @@ async function receive(ws: WebSocket, frame: Frame) {
     if (frame.code === 'PAIR_REQUIRED') {
       needsCode = true;
       connection = 'pair';
-      (await identity).token = '';
-      void chrome.storage.local.remove('token');
+      void (await identity).remember('');
       ws.close();
     }
   } else if (frame.type === 'ready' && connection === 'connecting') {
     const credentials = await identity;
     if (ws !== socket) return;
     if (frame.token) {
-      credentials.token = frame.token;
-      void chrome.storage.local.set({ token: frame.token });
+      void credentials.remember(frame.token);
     }
     connection = 'ready';
     failures = 0;
@@ -101,7 +95,7 @@ async function connect(code?: string) {
   connection = 'connecting';
   error = undefined;
   changed();
-  const ws = socket = new WebSocket('ws://127.0.0.1:' + PORT + '/extension?profile=' + credentials.profile);
+  const ws = socket = new WebSocket(WS_ORIGIN + '/extension?profile=' + encodeURIComponent(credentials.profile));
   const timeout = setTimeout(() => {
     if (socket === ws && connection === 'connecting') ws.close();
   }, 10_000);
@@ -122,7 +116,8 @@ async function connect(code?: string) {
     if (!credentials.token) needsCode = true;
     connection = needsCode ? 'pair' : 'offline';
     replaceSessions([]);
-    if (!error) error = 'Cannot reach WebGPT. Check that the local service is running.';
+    if (!error) error = hostedHost ? 'Cannot reach WebGPT at ' + hostedHost + '.'
+      : 'Cannot reach WebGPT. Check that the local service is running.';
     changed();
     if (!needsCode) retry = setTimeout(() => void connect(), Math.min(30_000, 1000 * 2 ** failures++));
   };

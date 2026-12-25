@@ -4,10 +4,10 @@ Install the workspace once with `npm ci` at the repository root. The application
 
 ## Trace a session
 
-1. [background.ts](apps/extension-host/src/background.ts) loads a profile UUID and local credential, opens the slot's loopback control WebSocket, and sends a hello. Ping frames and a reconnect alarm keep the paired link available.
+1. [background.ts](apps/extension-host/src/background.ts) loads a profile UUID and the credential for the build target, opens the configured control WebSocket, and sends a hello. Ping frames and a reconnect alarm keep the paired link available.
 2. [connections.ts](apps/extension-host/src/connections.ts) receives a pending request. Only the extension's own [picker](apps/extension-host/src/connect.ts) in the designated tab can accept or reject that request. It never receives the relay credential.
 3. [TabPicker](apps/extension-host/src/bridge/tabPicker.ts) rechecks availability. [TabRegistry](apps/extension-host/src/bridge/tabRegistry.ts) and [TabGroupManager](apps/extension-host/src/bridge/tabGroupManager.ts) track ownership and Chrome group changes.
-4. [ClientSession](apps/extension-host/src/bridge/clientSession.ts) routes the approved client's raw CDP commands over a dedicated, one-use local relay. [cdpPolicy](apps/extension-host/src/bridge/cdpPolicy.ts) blocks browser-wide changes and target discovery outside that session.
+4. [ClientSession](apps/extension-host/src/bridge/clientSession.ts) routes the approved client's raw CDP commands over a dedicated, one-use relay at the same origin as the control socket. [cdpPolicy](apps/extension-host/src/bridge/cdpPolicy.ts) blocks browser-wide changes and target discovery outside that session.
 5. The [panel](apps/extension-host/sidepanel-app/src/App.tsx) reads a sanitized session list, transcript and activity. A first message opens a picker through the service. Later turns, Stop and question replies use the same session ID. Disconnect drops that client's tab ownership.
 
 The session ID also identifies the run. [Diagnostics](apps/extension-host/src/diagnostics.ts) use the paired control connection. A session can emit 64 frames per minute, with the final four reserved for Stop and Disconnect. Debugger command failures are capped at three per minute. Keep the event and reason lists synchronized with the service. A failed or disconnected socket may lose its last event.
@@ -20,9 +20,11 @@ npm run lint --workspace sidepanel-app
 npm run smoke:extension
 npm run build -- --slot qa
 npm run smoke:extension
+WEBGPT_HOSTED_ORIGIN=https://webgpt.example.test npm run build
+npm run smoke:extension
 ```
 
-`npm test` builds Dev and runs policy, protocol and transcript tests. The smoke check verifies the current unpacked manifest, slot, worker imports, assets and license files.
+`npm test` builds Dev by default and runs policy, protocol, pairing and transcript tests. The smoke check verifies the current unpacked manifest, target, network policy, worker imports, assets and license files. These checks do not connect to the example host. Unset `WEBGPT_HOSTED_ORIGIN` before local browser checks.
 
 ### Headless browser checks
 

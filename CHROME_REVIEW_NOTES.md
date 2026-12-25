@@ -11,6 +11,6 @@ The [Manifest V3 extension](apps/extension-host/src/manifest.json) uses the foll
 | `debugger` | Send CDP commands to selected tabs and their frames or workers. |
 | `alarms` | Restore the control connection after the service worker sleeps. |
 
-There are no content scripts, host permissions or externally connectable pages. The worker initiates loopback WebSockets for the paired service and one approved relay per client. A client can read page contents and interact with an existing signed-in account. Browser inspection and screenshots can include sensitive information. Review [security guidance](SECURITY.md) before testing.
+There are no content scripts, host permissions or externally connectable pages. The worker opens one control WebSocket and one approved relay per client. Dev and QA use loopback. Hosted builds use secure WebSockets pinned to the single host shown during pairing and tab selection. A client can read page contents and interact with an existing signed-in account. Browser inspection and screenshots can include sensitive information. Review [security guidance](SECURITY.md) before testing.
 
 The existing control connection carries limited session diagnostics for picker, tab, debugger and connection events. The panel writes a run ID to the clipboard only when the user clicks **Copy**. The ID remains selectable if Chrome blocks that write. No persistent clipboard permission is requested.

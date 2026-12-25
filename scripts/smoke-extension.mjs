@@ -2,13 +2,18 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { buildTarget } from '../apps/extension-host/build-target.mjs';
 
 const dist = join(import.meta.dirname, '../apps/extension-host/dist-extension');
 const manifest = JSON.parse(readFileSync(join(dist, 'manifest.json'), 'utf8'));
-const { SLOT, PORT } = await import(pathToFileURL(join(dist, 'slot.js')));
-assert.ok(['dev', 'qa'].includes(SLOT));
-assert.equal(PORT, SLOT === 'qa' ? 4480 : 4380);
-assert.equal(manifest.name, SLOT === 'qa' ? 'WebGPT (QA)' : 'WebGPT (Dev)');
+const { SLOT, PORT, WS_ORIGIN } = await import(pathToFileURL(join(dist, 'slot.js')));
+const target = SLOT === 'hosted' ? buildTarget(undefined, WS_ORIGIN.replace(/^wss:/, 'https:')) : buildTarget(SLOT);
+assert.equal(SLOT, target.slot);
+assert.equal(PORT, target.port);
+assert.equal(WS_ORIGIN, target.wsOrigin);
+assert.equal(manifest.name, target.name);
+assert.equal(manifest.content_security_policy.extension_pages,
+  `script-src 'self'; object-src 'self'; connect-src ${SLOT === 'hosted' ? WS_ORIGIN : 'ws://127.0.0.1:*'}`);
 assert.deepEqual(manifest.permissions, ['debugger', 'tabs', 'tabGroups', 'storage', 'sidePanel', 'alarms']);
 for (const key of ['content_scripts', 'host_permissions', 'externally_connectable', 'web_accessible_resources', 'key'])
   assert.equal(manifest[key], undefined, key);

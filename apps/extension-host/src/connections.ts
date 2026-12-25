@@ -7,7 +7,7 @@ import { TabRegistry } from './bridge/tabRegistry.js';
 import type { Selection } from './bridge/types.js';
 import { validRelay, type Pick } from './protocol.js';
 import { diagnostics, type Report, type Reason } from './diagnostics.js';
-import { PORT } from './slot.js';
+import { WS_ORIGIN } from './slot.js';
 
 const pickerUrl = chrome.runtime.getURL('connect.html');
 
@@ -56,10 +56,10 @@ export class Connections {
     const { sessionId } = pick;
     if (this.pending.has(sessionId) || this.active.has(sessionId)) return;
     const report = diagnostics(sessionId, this.notify, () => this.describe(sessionId).tabIds.length);
-    if (!validRelay(pick.relayUrl, PORT)) {
+    if (!validRelay(pick.relayUrl, WS_ORIGIN)) {
       report('connection_error', 'relay_failed');
       this.notify({ type: 'reject', sessionId });
-      throw new Error('Invalid local relay address.');
+      throw new Error('Invalid WebGPT relay address.');
     }
     const request: Pending = { ...pick, report };
     this.pending.set(sessionId, request);

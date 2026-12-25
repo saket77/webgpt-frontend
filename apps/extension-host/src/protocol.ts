@@ -21,7 +21,8 @@ export type Transcript = {
 };
 export type SessionView = Session & Transcript & { tabIds: number[]; color?: string };
 export type State = {
-  slot: 'dev' | 'qa';
+  slot: 'dev' | 'qa' | 'hosted';
+  hostedHost?: string;
   connection: 'pair' | 'connecting' | 'offline' | 'ready';
   sessions: SessionView[];
   error?: string;
@@ -43,9 +44,9 @@ export type Frame =
   | { type: 'question'; sessionId: string; id: string; text: string }
   | { type: 'pong' };
 
-export function validRelay(url: string, port: number): boolean {
-  const prefix = 'ws://127.0.0.1:' + port + '/relay/';
-  return url.startsWith(prefix) && /^[a-zA-Z0-9_-]+$/.test(url.slice(prefix.length));
+export function validRelay(url: string, wsOrigin: string): boolean {
+  const prefix = wsOrigin + '/relay/';
+  return typeof url === 'string' && url.startsWith(prefix) && /^[a-zA-Z0-9_-]+$/.test(url.slice(prefix.length));
 }
 
 export function record(log: Transcript, frame: Extract<Frame, {type: 'message' | 'question' | 'activity'}>) {

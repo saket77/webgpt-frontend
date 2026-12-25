@@ -3,9 +3,10 @@ import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
+import { buildTarget } from '../apps/extension-host/build-target.mjs';
 
-const { values: { slot } } = parseArgs({ options: { slot: { type: 'string', default: 'dev' } } });
-if (!['dev', 'qa'].includes(slot)) throw new Error('Use --slot dev or --slot qa');
+const { values } = parseArgs({ options: { slot: { type: 'string' } } });
+const { slot, port, name, wsOrigin } = buildTarget(values.slot, process.env.WEBGPT_HOSTED_ORIGIN);
 const app = join(import.meta.dirname, '../apps/extension-host');
 const panel = join(app, 'sidepanel-app');
 const src = join(app, 'src');
@@ -20,7 +21,13 @@ for (const file of ['icons', 'sidepanel.html', 'connect.html', 'connect.css', 'b
   cpSync(join(src, file), join(dist, file), { recursive: true });
 cpSync(join(panel, 'dist/assets'), join(dist, 'sidepanel-app/dist/assets'), { recursive: true });
 const manifest = JSON.parse(readFileSync(join(src, 'manifest.json'), 'utf8'));
-manifest.name = slot === 'qa' ? 'WebGPT (QA)' : 'WebGPT (Dev)';
+manifest.name = name;
+if (slot === 'hosted') {
+  manifest.action.default_title = name;
+  manifest.content_security_policy.extension_pages = `script-src 'self'; object-src 'self'; connect-src ${wsOrigin}`;
+}
 writeFileSync(join(dist, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
-writeFileSync(join(dist, 'slot.js'), `export const SLOT = "${slot}";\nexport const PORT = ${slot === 'qa' ? 4480 : 4380};\n`);
+writeFileSync(join(dist, 'slot.js'), `export const SLOT = "${slot}";\n` +
+  (port ? `export const PORT = ${port};\n` : '') +
+  `export const WS_ORIGIN = ${JSON.stringify(wsOrigin)};\n`);
 console.log(`Built ${manifest.name} in ${dist}`);

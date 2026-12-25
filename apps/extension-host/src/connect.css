@@ -3,7 +3,7 @@ main { margin: clamp(20px, 7vh, 80px) auto; max-width: 540px; padding: 32px;
   background: white; border-radius: 24px; box-shadow: 0 16px 70px #30156618; }
 header, label, footer { display: flex; gap: 12px; align-items: center; }
 header { font-weight: 650; }
-h1 { margin-bottom: 0; font-size: 26px; }
+h1 { margin-bottom: 0; font-size: 26px; overflow-wrap: anywhere; }
 p, small { color: #625b72; overflow-wrap: anywhere; }
 fieldset { border: 0; padding: 0; margin: 22px 0 12px; max-height: 34vh; overflow: auto; min-width: 0; }
 legend { margin-bottom: 6px; font-weight: 600; }

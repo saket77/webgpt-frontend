@@ -6,13 +6,18 @@ import { ClientSession } from '../apps/extension-host/dist-extension/bridge/clie
 import { isDebuggableUrl } from '../apps/extension-host/dist-extension/bridge/ownedTab.js';
 import { record, validRelay } from '../apps/extension-host/dist-extension/protocol.js';
 
-test('relay URLs are one local slot and one opaque path segment', () => {
-  const host = 'ws://127.0.0.1:4380/relay/';
-  assert.ok(validRelay(host + 'aBCd9_0123-xyz', 4380));
-  for (const bad of ['a?token=b', 'foo#bar', '', '../x', 'a/b', '%2f', 'a\\b'])
-    assert.equal(validRelay(host + bad, 4380), false);
-  for (const bad of ['ws://localhost:4380', 'ws://127.0.0.1:4480', 'ws://127.0.0.1:4380@example.test'])
-    assert.equal(validRelay(bad + '/relay/x', 4380), false);
+test('relay URLs require the configured WebSocket origin and one opaque path segment', () => {
+  const origins = ['ws://127.0.0.1:4380', 'ws://127.0.0.1:4480', 'wss://example.test', 'wss://example.test:8443'];
+  for (const origin of origins) {
+    assert.ok(validRelay(origin + '/relay/aBCd9_0123-xyz', origin));
+    for (const bad of ['a?token=b', 'foo#bar', '', '../x', 'a/b', '%2f', 'a\\b'])
+      assert.equal(validRelay(origin + '/relay/' + bad, origin), false);
+    for (const other of [...origins, 'ws://localhost:4380', 'ws://example.test', 'wss://example.test.evil.test',
+      origin + '@example.test', 'https://example.test', 'wss://sub.example.test'])
+      assert.equal(validRelay(other + '/relay/x', origin), other === origin);
+    assert.equal(validRelay(origin + '/worker/x', origin), false);
+    assert.equal(validRelay(null, origin), false);
+  }
 });
 
 test('only web and blank tabs can be shared or navigated to', () => {

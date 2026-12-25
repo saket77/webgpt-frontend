@@ -1,4 +1,10 @@
 import type { Candidates, Selection } from './bridge/types.js';
+import { SLOT, WS_ORIGIN } from './slot.js';
+
+if (SLOT === 'hosted') {
+  document.querySelector('header')!.append(' HOSTED');
+  document.querySelector('h1')!.textContent = 'Share tabs with ' + new URL(WS_ORIGIN).host;
+}
 
 const form = document.querySelector('form')!;
 const share = document.querySelector<HTMLButtonElement>('button[type="submit"]')!;
