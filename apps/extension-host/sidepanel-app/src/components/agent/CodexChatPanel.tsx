@@ -1,6 +1,6 @@
 import { Box, Button, Group, Paper, ScrollArea, Stack, Text, Textarea } from "@mantine/core";
 import { Fragment, useLayoutEffect, useRef, useState, type FormEvent } from "react";
-import type { AgentSession, CodexActivity } from "../../controllers/useAgentRunController";
+import { downloadFile, type AgentSession, type ChatFile, type CodexActivity } from "../../controllers/useAgentRunController";
 import { CodexActivityLog } from "./CodexActivityLog";
 
 type CodexChatPanelProps = {
@@ -10,6 +10,37 @@ type CodexChatPanelProps = {
   onStop: () => Promise<unknown>;
   onReset: () => void;
 };
+
+function FileCard({ file, sessionId }: { file: ChatFile; sessionId: string }) {
+  const [pending, setPending] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const size = file.size < 1024 ? file.size + " B" : file.size < 1024 * 1024
+    ? Math.round(file.size / 1024) + " KB" : (file.size / 1024 / 1024).toFixed(1) + " MB";
+  async function download() {
+    setPending(true);
+    setFailed(false);
+    try {
+      await downloadFile(sessionId, file);
+    } catch {
+      setFailed(true);
+    } finally {
+      setPending(false);
+    }
+  }
+  return (
+    <div className="chat-file">
+      <Text className="chat-file-name" size="sm" fw={600}>{file.name}</Text>
+      <Text size="xs" c="#595563">{file.name.split(".").at(-1)?.toUpperCase()} · {size}</Text>
+      <Button type="button" size="compact-sm" color="violet.9" variant="light" radius="md"
+        aria-label={"Download " + file.name} loading={pending} onClick={() => void download()}
+        leftSection={<svg width="15" height="15" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <path d="M10 2v10m-4-4 4 4 4-4M3 13v3h14v-3" stroke="currentColor" strokeWidth="1.8"
+            strokeLinecap="round" strokeLinejoin="round"/>
+        </svg>}>Download</Button>
+      {failed && <Text role="alert" c="red" size="xs">Couldn’t download this file. Try again while the chat is connected.</Text>}
+    </div>
+  );
+}
 
 export function CodexChatPanel({ session, busyAction, onSend, onStop, onReset }: CodexChatPanelProps) {
   const [draft, setDraft] = useState("");
@@ -51,11 +82,13 @@ export function CodexChatPanel({ session, busyAction, onSend, onStop, onReset }:
           <Stack className="codex-transcript" gap="sm" p="md" role="log" aria-label="Codex chat">
             {!session && <Text size="sm" c="dimmed">Send a message, then choose the Chrome tabs to share with WebGPT.</Text>}
             <CodexActivityLog activities={byMessage.get(undefined) ?? []} terminal={!running} />
-            {session?.messages.map(({ id, role, text }) => (
+            {session?.messages.map(({ id, role, text, files, fileError }) => (
               <Fragment key={id}>
                 <Paper component="article" aria-label={role === "user" ? "You" : "Codex"}
                   className={role === "user" ? "user-message" : "confirmation-panel"}>
-                  <Text className="activity-event-body">{text}</Text>
+                  {text && <Text className="activity-event-body">{text}</Text>}
+                  {files?.map(file => <FileCard key={file.id} file={file} sessionId={session.sessionId} />)}
+                  {fileError && <Text role="alert" c="red" size="xs">Some files could not be received.</Text>}
                 </Paper>
                 <CodexActivityLog activities={byMessage.get(id) ?? []} terminal={!running} />
               </Fragment>

@@ -1,12 +1,13 @@
 // Opt-in cross-repository integration. The local service and browser workers are
 // real. The planner, capability author and reviewer are local scripts.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { once } from 'node:events';
 import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { chromium } from 'playwright-core';
 
@@ -15,6 +16,13 @@ const require = createRequire(join(backend, 'package.json'));
 const { startService } = require('./server.js');
 const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
 const { StdioClientTransport } = require('@modelcontextprotocol/sdk/client/stdio.js');
+
+// Keep real report data out of the checkout. The optional fixture is an
+// existing UTF-8 export. A scripted planner writes it in an isolated profile.
+const fixture = process.env.WEBGPT_TEST_DOWNLOAD_FILE;
+const reportName = fixture ? basename(fixture) : 'sample report.xml';
+const report = fixture ? await readFile(fixture) : Buffer.from('<report>résumé &amp; ' + 'x'.repeat(68000) + '</report>');
+assert.ok(report.equals(Buffer.from(report.toString('utf8'))), 'Expected a UTF-8 report');
 
 const feedback = 'Make the decision name the object being saved.';
 const evidence = 'Save draft is the button label.';
@@ -202,6 +210,12 @@ async function scenario(clientLabel) {
           return reply.contentItems.map(item => item.text).join('\n');
         };
         assert.match(await request('browser_snapshot'), /Fixture Bravo/);
+        if (text === 'Export the report') {
+          await request('browser_evaluate', {
+            function: '() => ' + JSON.stringify(report.toString('utf8')), format: 'string', filename: reportName,
+          });
+          return 'Saved [the report](./' + reportName + ')';
+        }
         if (text === 'Teach the draft skill') {
           await publish(request, pages.Bravo, 'Panel example');
           return 'Published the draft skill from Bravo';
@@ -437,6 +451,16 @@ async function scenario(clientLabel) {
     await panel.getByLabel('Answer Codex').fill('Yes');
     await panel.getByRole('button', { name: 'Send' }).click();
     await panel.getByText('Read Bravo. Answer was Yes').waitFor();
+    await chat('Export the report');
+    await panel.getByText('Saved the report', { exact: true }).waitFor();
+    const [download] = await Promise.all([
+      panel.waitForEvent('download'),
+      panel.getByRole('button', { name: 'Download ' + reportName, exact: true }).click(),
+    ]);
+    assert.equal(download.suggestedFilename(), reportName);
+    const copy = await readFile(await download.path());
+    assert.ok(copy.equals(report), 'Download must exactly match the input bytes');
+    console.log('Verified panel download', copy.length, 'bytes, SHA-256', createHash('sha256').update(copy).digest('hex'));
     assert.equal(plannerStarts, 1);
     if (panelTeaches) {
       await chat('Teach the draft skill');

@@ -5,7 +5,15 @@ export type Session = {
   status: 'connecting' | 'idle' | 'running' | 'awaiting_user' | 'stopped';
 };
 
-export type ChatMessage = { id: string; role: 'user' | 'assistant'; text: string };
+export type ChatFile = { id: string; name: string; size: number };
+export type ChatMessage = {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  files?: ChatFile[];
+  fileError?: boolean;
+};
+export type IncomingFile = { name: string; size: number; base64: string };
 export type Activity = {
   id: string;
   afterMessage?: string;
@@ -40,7 +48,7 @@ export type Frame =
   | { type: 'sessions'; sessions: Session[] }
   | { type: 'error'; message: string; code?: string; sessionId?: string }
   | { type: 'activity'; sessionId: string; label: string; phase: string; source: string }
-  | { type: 'message'; sessionId: string; text: string; role: 'assistant' | 'user' }
+  | { type: 'message'; sessionId: string; text: string; role: 'assistant' | 'user'; files?: IncomingFile[] }
   | { type: 'question'; sessionId: string; id: string; text: string }
   | { type: 'pong' };
 
@@ -51,7 +59,9 @@ export function validRelay(url: string, wsOrigin: string): boolean {
 
 export function record(log: Transcript, frame: Extract<Frame, {type: 'message' | 'question' | 'activity'}>) {
   if (frame.type === 'message') {
-    log.messages.push({ id: crypto.randomUUID(), role: frame.role, text: frame.text });
+    const message: ChatMessage = { id: crypto.randomUUID(), role: frame.role, text: frame.text };
+    log.messages.push(message);
+    return message;
   } else if (frame.type === 'question') {
     log.question = { id: frame.id, text: frame.text };
   } else {

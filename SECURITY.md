@@ -16,4 +16,6 @@ The worker checks extension sender identity and page, restricts each relay to th
 
 The service worker holds chat and activity in memory while connected. Its [diagnostic frames](apps/extension-host/src/diagnostics.ts) contain only the run ID, fixed event and reason labels, and a capped tab count. The extension drops excess events during bursts or socket congestion. It never includes tab IDs, page text, URLs, debugger payloads or raw exceptions in these frames.
 
+The worker accepts attachments from the paired service on assistant messages in its own panel chats. It validates the basename, file type, size and encoding, and assigns a fresh ID to each file. Only the side panel can request the bytes for a session and file ID. The panel creates a temporary local URL on click. Chat text and page links cannot create download cards. Treat downloaded files as untrusted and review them before opening.
+
 The service writes a separate run history that can include site origins, filtered planner messages and teaching feedback. Treat it as private even after redaction. Review logs before sharing them and keep browser logs, screenshots and transcripts out of version control.

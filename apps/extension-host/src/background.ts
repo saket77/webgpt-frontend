@@ -112,6 +112,7 @@ async function panel({ type, code, sessionId, text, id }: PanelAction) {
   if (type === 'state') return snapshot();
   if (type === 'pair' && connection === 'pair' && code && /^\d{8}$/.test(code)) return connect(code);
   if (type === 'retry') return connect();
+  if (type === 'download' && sessionId && id) return primary.download(sessionId, id);
   if ((type === 'disconnect' || type === 'stop') && sessionId) {
     const owner = [primary, ...local.active.values()].find(route => route.sessions.has(sessionId));
     if (!owner) throw new Error('This session is no longer available.');

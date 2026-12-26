@@ -17,4 +17,6 @@ WebGPT reads tab titles, addresses and group membership locally to show eligible
 
 The extension stores a random profile ID and any pairing credential in local Chrome extension storage. It uses session storage for browser group recovery and keeps active chat state in memory. A desktop process or paired service can retain run logs, outputs, cached artifacts and library records independently.
 
+The paired service can send generated files during a turn or with the final reply. The extension keeps received files in memory while the chat is connected, even if you stop the turn or close the panel. Choosing **Download** saves a copy on your device. Disconnecting or restarting the extension clears the extension’s copies and leaves your downloads in place.
+
 Drag a tab out of a group or use **Sessions → Disconnect** to revoke the assistant's access. Closing the panel alone leaves sessions active. Removing the extension removes its local storage. Disconnecting cannot undo completed actions or erase information already received by an assistant. Review local files under the WebGPT service home and contact your service operator or desktop provider for help with their stored records.

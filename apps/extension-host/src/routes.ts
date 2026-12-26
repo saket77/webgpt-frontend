@@ -1,14 +1,27 @@
 import type { Connections } from './connections.js';
-import { record, type Frame, type Session, type SessionView, type State, type Transcript } from './protocol.js';
+import { record, type Frame, type IncomingFile, type Session, type SessionView, type State, type Transcript } from './protocol.js';
 
 type Entry = Session & Transcript & { runId: string };
 type Source = State['slot'] | 'local';
 export type Owner = { source: Source; origin: string; send: (frame: object) => void };
 
+const maxFileBytes = 5 * 1024 * 1024;
+const fileTypes = /\.(xml|xlsx?|csv|tsv|ods|docx?|odt|pptx?|pdf|txt|md|jsonl?|png|jpe?g|webp|gif|zip)$/i;
+
+function validFile(file: IncomingFile) {
+  if (!file || typeof file.name !== 'string' || !/^[a-zA-Z0-9][\w .-]{0,160}$/.test(file.name) ||
+      !fileTypes.test(file.name) || !Number.isSafeInteger(file.size) || file.size < 1 ||
+      file.size > maxFileBytes || typeof file.base64 !== 'string' ||
+      file.base64.length !== 4 * Math.ceil(file.size / 3)) return false;
+  try { return atob(file.base64).length === file.size; } catch { return false; }
+}
+
 // Session IDs belong to the process that created them. A local process must
 // never be able to remove, impersonate or receive events for a hosted run.
 export class Route {
   readonly sessions = new Map<string, Entry>();
+  // Keep file contents out of the panel's state and its repeated transcript updates.
+  private files = new Map<string, Map<string, string>>();
   private prefix: string;
 
   constructor(readonly owner: Owner, private connections: Connections) {
@@ -44,6 +57,7 @@ export class Route {
     for (const id of this.sessions.keys()) {
       if (seen.has(id)) continue;
       this.sessions.delete(id);
+      this.files.delete(id);
       this.connections.end(id);
     }
   }
@@ -67,10 +81,35 @@ export class Route {
     } else if (frame.type === 'activity' || (entry.internal && (frame.type === 'message' || frame.type === 'question'))) {
       if (frame.type === 'activity' && ![frame.label, frame.source, frame.phase].every(field => typeof field === 'string'))
         throw new Error('Invalid activity.');
-      record(entry, frame);
+      const message = record(entry, frame);
+      if (message?.role === 'assistant' && frame.type === 'message' && frame.files !== undefined) {
+        if (!Array.isArray(frame.files) || frame.files.length > 10) {
+          message.fileError = true;
+          return;
+        }
+        const cache = this.files.get(entry.sessionId) ?? new Map<string, string>();
+        let total = 0;
+        for (const file of frame.files) {
+          if (!validFile(file) || total + file.size > 10 * 1024 * 1024) {
+            message.fileError = true;
+            continue;
+          }
+          total += file.size;
+          const id = crypto.randomUUID();
+          cache.set(id, file.base64);
+          (message.files ??= []).push({ id, name: file.name, size: file.size });
+        }
+        if (cache.size) this.files.set(entry.sessionId, cache);
+      }
       // External clients display only their latest activity in the panel.
       if (!entry.internal && entry.activities.length > 1) entry.activities.splice(0, entry.activities.length - 1);
     }
+  }
+
+  download(sessionId: string, id: string) {
+    const data = this.sessions.get(sessionId)?.internal && this.files.get(sessionId)?.get(id);
+    if (!data) throw new Error('This file is no longer available.');
+    return data;
   }
 
   action(id: string, type: 'stop' | 'disconnect') {

@@ -15,6 +15,64 @@ const fixture = () => ({
   describe: () => ({ tabIds: [] }),
 });
 
+const chat = { ...session, internal: true, status: 'idle' };
+const message = { type: 'message', sessionId: chat.sessionId, role: 'assistant', text: 'Done' };
+function attachment(name, str) {
+  const bytes = Buffer.from(str);
+  return { name, size: bytes.length, base64: bytes.toString('base64') };
+}
+
+test('file cards resolve per reply and session, never through transcript bytes or paths', async () => {
+  const route = new Route({ source: 'hosted' }, fixture());
+  const sessions = [chat, { ...chat, sessionId: 'two' }];
+  route.replace(sessions);
+  const xml = attachment('Report.xml', '<Workbook>Αθήνα</Workbook>');
+  const png = attachment('Picture.PNG', [0, 255, 27]);
+  const update = attachment('Report.xml', '<Workbook>December</Workbook>');
+  await route.receive({ ...message, files: [xml, png] });
+  route.replace(sessions);
+  await route.receive({ ...message, files: [update] });
+  await route.receive({ ...message, text: '[Download](./file.xml)' });
+  await route.receive({ ...message, role: 'user', files: [xml] });
+  const views = route.views();
+  const [first, second, plain, user] = views[0].messages;
+  assert.doesNotMatch(JSON.stringify(views), /base64/);
+  assert.deepEqual(first.files.map(f => f.name), [xml.name, png.name]);
+  assert.equal(first.files[0].size, xml.size);
+  assert.equal(plain.files, undefined);
+  assert.equal(user.files, undefined);
+  const id = first.files[0].id;
+  assert.equal(route.download('one', id), xml.base64);
+  assert.equal(route.download('one', first.files[1].id), png.base64);
+  assert.equal(route.download('one', second.files[0].id), update.base64);
+  assert.throws(() => route.download('two', id));
+  assert.throws(() => route.download('one', xml.name));
+  route.replace([]);
+  route.replace(sessions);
+  assert.throws(() => route.download('one', id));
+});
+
+test('invalid files, oversized transfers and excess attachments cannot produce download buttons', async () => {
+  const route = new Route({ source: 'dev' }, fixture());
+  route.replace([chat]);
+  const ok = attachment('report.csv', 'sample');
+  for (const files of [null, {}, [null], Array(11).fill(ok), [{ ...ok, size: -1 }],
+      [{ ...ok, size: 5 * 1024 * 1024 + 1 }], [{ ...ok, base64: '////////', size: 5 }],
+      [{ ...ok, base64: '????????' }], [{ ...ok, name: '../private.csv' }],
+      [{ ...ok, name: 'http://example.test/file.csv' }], [{ ...ok, name: 'file.exe' }]]) {
+    await route.receive({ ...message, files });
+    const last = route.views()[0].messages.at(-1);
+    assert.equal(last.text, message.text);
+    assert.equal(last.fileError, true);
+    assert.equal(last.files, undefined);
+  }
+  const max = attachment('archive.zip', Buffer.alloc(5 * 1024 * 1024));
+  await route.receive({ ...message, files: [max, max, ok] });
+  const last = route.views()[0].messages.at(-1);
+  assert.equal(last.files.length, 2);
+  assert.equal(last.fileError, true);
+});
+
 test('bootstrap can only name a numeric IPv4 loopback port and a 32-byte base64url ticket', () => {
   const { endpoint, origin } = localEndpoint(fragment);
   assert.equal(origin, 'ws://127.0.0.1:41373');

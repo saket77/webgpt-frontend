@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { SessionView, State } from "../../../src/protocol";
-export type { Activity as CodexActivity, SessionView as AgentSession } from "../../../src/protocol";
+import type { ChatFile, SessionView, State } from "../../../src/protocol";
+export type { Activity as CodexActivity, ChatFile, SessionView as AgentSession } from "../../../src/protocol";
 
 export type Command = { type: string; sessionId?: string; id?: string; text?: string; code?: string };
 
@@ -8,6 +8,23 @@ async function send(command: Command) {
   const response = await chrome.runtime.sendMessage(command);
   if (response.error) throw new Error(response.error);
   return response.value;
+}
+
+export async function downloadFile(sessionId: string, file: ChatFile) {
+  const base64 = await send({ type: "download", sessionId, id: file.id });
+  const binary = atob(base64);
+  if (binary.length !== file.size) throw new Error("Incomplete download.");
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  const link = document.createElement("a");
+  link.download = file.name;
+  link.href = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
+  try {
+    link.click();
+  } finally {
+    // Chrome starts consuming the blob asynchronously after the click.
+    window.setTimeout(() => URL.revokeObjectURL(link.href), 30_000);
+  }
 }
 
 export function useAgentRunController() {

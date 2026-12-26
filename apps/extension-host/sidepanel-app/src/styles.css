@@ -217,6 +217,27 @@ body {
   overflow-wrap: anywhere;
 }
 
+.chat-file {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px 8px;
+  align-items: center;
+  padding: 10px 12px;
+  border: 1px solid #e3dcf7;
+  border-radius: 12px;
+  background: #faf8ff;
+}
+
+* + .chat-file {
+  margin-top: 12px;
+}
+
+.chat-file-name,
+.chat-file [role="alert"] {
+  grid-column: 1 / -1;
+  overflow-wrap: anywhere;
+}
+
 .composer-wrap {
   flex: 0 0 auto;
   padding: 14px 16px 16px;

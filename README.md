@@ -37,6 +37,14 @@ For the private pilot, the service operator must authorize the exact extension I
 
 Send a message, review the picker and choose **Share tabs** or **Cancel**. The paired service runs its own planner and Playwright engine. Hosted chat and browser traffic use TLS with the host shown during pairing. Each hosted origin has its own credential. Never put a code or token into a build.
 
+## Download files from a chat
+
+Choose **Download** on a file card to save a copy through Chrome. A **CSV ready** card appears as soon as WebGPT exports a table, even while it works on the rest of your request. Other reports, PDFs and screenshots arrive with the final reply. Each turn can deliver up to 10 files, each at most 5 MiB and together at most 10 MiB.
+
+If you press **Stop** or the turn fails, you can still download files already shown in the chat. Pending files stay unsent. If WebGPT reaches the 30-minute limit, it also sends verified pending files and marks the result incomplete.
+
+You can close and reopen the panel while the chat stays connected. Save files before disconnecting or reloading the extension. Those actions clear the cards and leave files you downloaded on your device.
+
 ## Manage sessions
 
 - Choose HTTP, HTTPS or blank tabs. Drag a tab into a colored group to share it or out to revoke access. Pages opened from shared tabs can join the same group.
